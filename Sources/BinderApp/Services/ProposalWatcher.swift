@@ -307,12 +307,10 @@ final class ProposalWatcher {
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: dirFD,
             eventMask: [.write, .rename, .extend],
-            queue: DispatchQueue.global(qos: .utility)
+            queue: DispatchQueue.main
         )
         source.setEventHandler { [weak self] in
-            Task { @MainActor in
-                self?.scanNow()
-            }
+            self?.scanNow()
         }
         source.resume()
         dispatchSource = source

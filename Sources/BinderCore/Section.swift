@@ -10,7 +10,8 @@ public struct SectionEdit: Codable, Sendable, Equatable {
     }
 }
 
-public struct SectionContent: Sendable, Equatable {
+public struct SectionContent: Sendable, Equatable, Identifiable {
+    public var id: String { slug }
     public var slug: String
     public var title: String
     public var style: SectionStyle

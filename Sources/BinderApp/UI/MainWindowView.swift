@@ -12,6 +12,9 @@ struct MainWindowView: View {
     @State private var lastLoadedVersion: String?
     @State private var showPreview: Bool = false
     @State private var showNewProjectSheet: Bool = false
+    @State private var showNewSectionSheet: Bool = false
+    @State private var sectionToRename: SectionContent?
+    @State private var sectionToDelete: SectionContent?
     @State private var hoveredSectionSlug: String?
 
     private enum WorkspaceTab: String, CaseIterable, Identifiable {
@@ -40,6 +43,36 @@ struct MainWindowView: View {
         .frame(minWidth: BinderTheme.mainWindowMinWidth, minHeight: BinderTheme.mainWindowMinHeight)
         .sheet(isPresented: $showNewProjectSheet) {
             NewProjectSheet(appState: appState)
+        }
+        .sheet(isPresented: $showNewSectionSheet) {
+            if let slug = appState.selectedProjectSlug {
+                NewSectionSheet(appState: appState, projectSlug: slug)
+            }
+        }
+        .sheet(item: $sectionToRename) { section in
+            if let slug = appState.selectedProjectSlug {
+                RenameSectionSheet(appState: appState, projectSlug: slug, section: section)
+            }
+        }
+        .alert(
+            "Delete Section?",
+            isPresented: Binding(
+                get: { sectionToDelete != nil },
+                set: { if !$0 { sectionToDelete = nil } }
+            ),
+            presenting: sectionToDelete
+        ) { sec in
+            Button("Delete", role: .destructive) {
+                if let slug = appState.selectedProjectSlug {
+                    appState.deleteSection(project: slug, section: sec.slug, baseVersion: sec.baseVersion)
+                }
+                sectionToDelete = nil
+            }
+            Button("Cancel", role: .cancel) {
+                sectionToDelete = nil
+            }
+        } message: { sec in
+            Text("Remove \"\(sec.title)\" and its markdown file? You can still recover it from History.")
         }
         .onAppear {
             appState.refreshAll()
@@ -278,18 +311,62 @@ struct MainWindowView: View {
 
     private func sectionsEditorView(projectSlug: String) -> some View {
         HSplitView {
-            List(appState.sections, id: \.slug, selection: $selectedSectionSlug) { section in
+            VStack(spacing: 0) {
                 HStack {
-                    Text(section.title)
-                        .font(BinderTheme.bodyFont)
-                    Spacer()
-                    Text("~\(section.estimatedTokens)")
-                        .font(BinderTheme.badgeFont)
+                    Text("Sections")
+                        .font(BinderTheme.captionFont.weight(.semibold))
                         .foregroundStyle(BinderTheme.textSecondary)
+                    Spacer()
+                    Button {
+                        showNewSectionSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Add Section")
                 }
-                .tag(section.slug)
+                .padding(.horizontal, BinderTheme.spacingMD)
+                .padding(.vertical, BinderTheme.spacingSM)
+
+                Divider()
+
+                List(appState.sections, id: \.slug, selection: $selectedSectionSlug) { section in
+                    HStack {
+                        Text(section.title)
+                            .font(BinderTheme.bodyFont)
+                        if section.style == .log {
+                            Text("log")
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundStyle(BinderTheme.textSecondary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(BinderTheme.surfaceSecondary, in: Capsule())
+                        }
+                        Spacer()
+                        Text("~\(section.estimatedTokens)")
+                            .font(BinderTheme.badgeFont)
+                            .foregroundStyle(BinderTheme.textSecondary)
+                    }
+                    .tag(section.slug)
+                    .contextMenu {
+                        Button("Rename…") {
+                            sectionToRename = section
+                        }
+                        Divider()
+                        Button("Move Up") {
+                            appState.moveSection(project: projectSlug, section: section.slug, offset: -1)
+                        }
+                        Button("Move Down") {
+                            appState.moveSection(project: projectSlug, section: section.slug, offset: 1)
+                        }
+                        Divider()
+                        Button("Delete…", role: .destructive) {
+                            sectionToDelete = section
+                        }
+                    }
+                }
             }
-            .frame(minWidth: 180, maxWidth: 240)
+            .frame(minWidth: 190, maxWidth: 250)
             .onChange(of: selectedSectionSlug) { _, _ in
                 syncSelectedSection(force: true)
             }
@@ -752,5 +829,82 @@ private struct NewProjectSheet: View {
         }
         .padding(BinderTheme.spacingLG)
         .frame(width: 400)
+    }
+}
+
+private struct NewSectionSheet: View {
+    let appState: BinderAppState
+    let projectSlug: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var title: String = ""
+    @State private var style: SectionStyle = .prose
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: BinderTheme.spacingMD) {
+            Text("New Section")
+                .font(.headline)
+
+            TextField("Section title (e.g. Systems, Runbooks, Company)", text: $title)
+                .textFieldStyle(.roundedBorder)
+
+            Picker("Style", selection: $style) {
+                Text("Prose (living doc)").tag(SectionStyle.prose)
+                Text("Log (dated entries, newest first)").tag(SectionStyle.log)
+            }
+            .pickerStyle(.segmented)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Add") {
+                    appState.addSection(project: projectSlug, title: title, style: style)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(BinderTheme.spacingLG)
+        .frame(width: 380)
+    }
+}
+
+private struct RenameSectionSheet: View {
+    let appState: BinderAppState
+    let projectSlug: String
+    let section: SectionContent
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var title: String
+
+    init(appState: BinderAppState, projectSlug: String, section: SectionContent) {
+        self.appState = appState
+        self.projectSlug = projectSlug
+        self.section = section
+        _title = State(initialValue: section.title)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: BinderTheme.spacingMD) {
+            Text("Rename Section")
+                .font(.headline)
+
+            TextField("Section title", text: $title)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    appState.renameSection(project: projectSlug, section: section.slug, newTitle: title)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(BinderTheme.spacingLG)
+        .frame(width: 360)
     }
 }

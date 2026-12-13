@@ -480,6 +480,19 @@ public final class BinderStore: Sendable {
         return try saveProjectConfig(config, slug: slug)
     }
 
+    public func renameSection(project slug: String, section sectionSlug: String, newTitle: String) throws -> String {
+        var config = try loadProjectConfig(slug: slug)
+        guard let idx = config.sections.firstIndex(where: { $0.slug == sectionSlug }) else {
+            throw BinderError.sectionNotFound(project: slug, section: sectionSlug)
+        }
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw BinderError.invalidOperation("Section title cannot be empty")
+        }
+        config.sections[idx].title = trimmed
+        return try saveProjectConfig(config, slug: slug)
+    }
+
     public func deleteSection(project slug: String, section sectionSlug: String, baseVersion: String) throws -> [String] {
         var config = try loadProjectConfig(slug: slug)
         let current = try readSection(project: slug, section: sectionSlug)

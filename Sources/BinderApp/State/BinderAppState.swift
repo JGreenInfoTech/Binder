@@ -291,6 +291,57 @@ final class BinderAppState {
         }
     }
 
+    func addSection(project slug: String, title: String, style: SectionStyle) {
+        do {
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanTitle.isEmpty else { return }
+            let (_, touched) = try store.createSection(
+                project: slug,
+                title: cleanTitle,
+                style: style == .log ? .log : nil
+            )
+            _ = try git.commit(paths: touched, actor: "user", reason: "Add section \(cleanTitle)")
+            refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func renameSection(project slug: String, section sectionSlug: String, newTitle: String) {
+        do {
+            let path = try store.renameSection(project: slug, section: sectionSlug, newTitle: newTitle)
+            _ = try git.commit(paths: [path], actor: "user", reason: "Rename section \(sectionSlug) to \(newTitle)")
+            refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func moveSection(project slug: String, section sectionSlug: String, offset: Int) {
+        var slugs = sections.map(\.slug)
+        guard let idx = slugs.firstIndex(of: sectionSlug) else { return }
+        let target = idx + offset
+        guard target >= 0 && target < slugs.count else { return }
+        slugs.swapAt(idx, target)
+        do {
+            let path = try store.reorderSections(project: slug, order: slugs)
+            _ = try git.commit(paths: [path], actor: "user", reason: "Reorder sections")
+            refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func deleteSection(project slug: String, section sectionSlug: String, baseVersion: String) {
+        do {
+            let touched = try store.deleteSection(project: slug, section: sectionSlug, baseVersion: baseVersion)
+            _ = try git.commit(paths: touched, actor: "user", reason: "Delete section \(sectionSlug)")
+            refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     func revertCommit(_ commit: GitCommit) {
         do {
             _ = try git.revert(commitHash: commit.hash)
