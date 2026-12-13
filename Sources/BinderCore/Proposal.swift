@@ -164,7 +164,7 @@ public struct ProposalRequest: Codable, Sendable, Equatable {
     public var created: Date
 
     public init(
-        id: String = BinderUtilities.generateShortID(length: 4, prefix: "p_"),
+        id: String = BinderUtilities.generateShortID(length: 8, prefix: "p_"),
         project: String,
         agent: String,
         reason: String,
@@ -217,17 +217,24 @@ public struct ProposalResult: Codable, Sendable, Equatable {
 
 public enum PolicyEvaluator {
     /// Returns the strictest PolicyLevel across all operations and touched sections.
-    /// If `recentAutoAppliedClips` meets or exceeds `clipBurstLimit`, any `add_clip` op escalates to `.ask`.
+    /// Counts `add_clip` operations in BOTH the recent 1-hour history AND the current request so a single
+    /// batched proposal cannot bypass `clipBurstLimit`.
     public static func effectivePolicy(
         for request: ProposalRequest,
         policies: ProjectPolicies,
         recentAutoAppliedClips: Int = 0,
         clipBurstLimit: Int = 20
     ) -> PolicyLevel {
+        let clipsInRequest = request.ops.reduce(0) { count, op in
+            if case .addClip = op { return count + 1 }
+            return count
+        }
+        let exceedsBurst = (recentAutoAppliedClips + clipsInRequest) > clipBurstLimit
+
         var strictest: PolicyLevel = .apply
         for op in request.ops {
             var opLevel = policies.policy(forOperation: op.opName)
-            if case .addClip = op, opLevel == .apply, recentAutoAppliedClips >= clipBurstLimit {
+            if case .addClip = op, opLevel == .apply, exceedsBurst {
                 opLevel = .ask
             }
             if opLevel > strictest {
@@ -240,5 +247,87 @@ public enum PolicyEvaluator {
             }
         }
         return strictest
+    }
+}
+
+public enum PolicyDecision: Sendable, Equatable {
+    case autoApply
+    case requireReview(PolicyLevel)
+}
+
+/// Pure, testable policy engine managing project-scoped 1-hour trust windows and auto-applied clip burst limits.
+public struct ProposalPolicyEngine: Sendable {
+    public let clipBurstLimit: Int
+    public let trustDuration: TimeInterval
+    private var recentAutoClipTimestamps: [String: [Date]] = [:]
+    private var trustWindows: [String: Date] = [:]
+
+    public init(clipBurstLimit: Int = 20, trustDuration: TimeInterval = 3600) {
+        self.clipBurstLimit = clipBurstLimit
+        self.trustDuration = trustDuration
+    }
+
+    public mutating func evaluate(
+        request: ProposalRequest,
+        policies: ProjectPolicies,
+        now: Date = Date()
+    ) -> PolicyDecision {
+        let recentCount = countRecentAutoClips(for: request.agent, now: now)
+        let effective = PolicyEvaluator.effectivePolicy(
+            for: request,
+            policies: policies,
+            recentAutoAppliedClips: recentCount,
+            clipBurstLimit: clipBurstLimit
+        )
+        switch effective {
+        case .apply:
+            return .autoApply
+        case .ask:
+            if isTrusted(request: request, now: now) {
+                return .autoApply
+            }
+            return .requireReview(.ask)
+        case .alwaysAsk:
+            return .requireReview(.alwaysAsk)
+        }
+    }
+
+    /// Grants a 1-hour trust window scoped to `(agent, project, opName)` for `.ask` proposals only.
+    public mutating func grantTrust(for request: ProposalRequest, policy: PolicyLevel, now: Date = Date()) {
+        guard policy == .ask else { return }
+        let expiry = now.addingTimeInterval(trustDuration)
+        for op in request.ops {
+            trustWindows[trustKey(agent: request.agent, project: request.project, opName: op.opName)] = expiry
+        }
+    }
+
+    public mutating func recordApplied(_ request: ProposalRequest, now: Date = Date()) {
+        let clipOps = request.ops.reduce(0) { acc, op in
+            if case .addClip = op { return acc + 1 }
+            return acc
+        }
+        guard clipOps > 0 else { return }
+        recentAutoClipTimestamps[request.agent, default: []].append(contentsOf: Array(repeating: now, count: clipOps))
+    }
+
+    public func isTrusted(request: ProposalRequest, now: Date = Date()) -> Bool {
+        guard !request.ops.isEmpty else { return false }
+        return request.ops.allSatisfy { op in
+            if let expiry = trustWindows[trustKey(agent: request.agent, project: request.project, opName: op.opName)] {
+                return expiry > now
+            }
+            return false
+        }
+    }
+
+    private mutating func countRecentAutoClips(for agent: String, now: Date) -> Int {
+        let cutoff = now.addingTimeInterval(-3600)
+        let kept = (recentAutoClipTimestamps[agent] ?? []).filter { $0 > cutoff }
+        recentAutoClipTimestamps[agent] = kept
+        return kept.count
+    }
+
+    private func trustKey(agent: String, project: String, opName: String) -> String {
+        "\(agent)::\(project)::\(opName)"
     }
 }

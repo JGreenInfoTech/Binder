@@ -132,6 +132,7 @@ public final class BinderStore: Sendable {
     }
 
     public func loadProjectConfig(slug: String) throws -> ProjectConfig {
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
         let url = projectConfigURL(for: slug)
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw BinderError.projectNotFound(slug)
@@ -141,9 +142,20 @@ public final class BinderStore: Sendable {
     }
 
     public func saveProjectConfig(_ config: ProjectConfig, slug: String) throws -> String {
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
         let yaml = try config.encodeToYAML()
         try BinderUtilities.writeAtomically(Data(yaml.utf8), to: projectConfigURL(for: slug))
         return "\(slug)/project.yaml"
+    }
+
+    public func deleteProject(slug: String) throws -> [String] {
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
+        let url = projectURL(for: slug)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw BinderError.projectNotFound(slug)
+        }
+        try FileManager.default.removeItem(at: url)
+        return [slug]
     }
 
     public func listProjectSlugs() throws -> [String] {
@@ -216,6 +228,29 @@ public final class BinderStore: Sendable {
 
     // MARK: - Clips
 
+    /// Generates an 8-character clip ID guaranteed not to collide with any existing inbox/archive clip in the project.
+    public func generateUniqueClipID(project slug: String, avoiding extra: Set<String> = []) -> String {
+        var used = extra
+        let fm = FileManager.default
+        for dir in [inboxURL(for: slug), archiveURL(for: slug)] {
+            if let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for u in urls where u.pathExtension == "md" {
+                    let stem = u.deletingPathExtension().lastPathComponent
+                    if let dash = stem.lastIndex(of: "-") {
+                        used.insert(String(stem[stem.index(after: dash)...]))
+                    }
+                }
+            }
+        }
+        for _ in 0..<16 {
+            let candidate = BinderUtilities.generateShortID(length: 8)
+            if !used.contains(candidate) {
+                return candidate
+            }
+        }
+        return String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
+    }
+
     @discardableResult
     public func addTextClip(
         project slug: String,
@@ -225,12 +260,14 @@ public final class BinderStore: Sendable {
         sourceURL: String? = nil,
         note: String? = nil,
         captured: Date = Date(),
-        id: String = BinderUtilities.generateShortID()
+        id: String? = nil
     ) throws -> (clip: Clip, relativePath: String) {
         _ = try loadProjectConfig(slug: slug)
+        let clipID = id ?? generateUniqueClipID(project: slug)
+        try BinderUtilities.validateIdentifier(clipID, kind: "clip")
         let tokens = estimator.estimate(text)
         let clip = Clip(
-            id: id,
+            id: clipID,
             captured: captured,
             sourceApp: sourceApp,
             sourceTitle: sourceTitle,
@@ -254,9 +291,11 @@ public final class BinderStore: Sendable {
         sourceFileURL: URL,
         note: String? = nil,
         captured: Date = Date(),
-        id: String = BinderUtilities.generateShortID()
+        id: String? = nil
     ) throws -> (clip: Clip, touchedPaths: [String]) {
         _ = try loadProjectConfig(slug: slug)
+        let clipID = id ?? generateUniqueClipID(project: slug)
+        try BinderUtilities.validateIdentifier(clipID, kind: "clip")
         let fm = FileManager.default
         let attrs = try fm.attributesOfItem(atPath: sourceFileURL.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -264,7 +303,7 @@ public final class BinderStore: Sendable {
         var touched: [String] = []
         let storedFileRef: String
         if size <= Self.copySizeLimitBytes {
-            let destName = "\(id)-\(sourceFileURL.lastPathComponent)"
+            let destName = "\(clipID)-\(sourceFileURL.lastPathComponent)"
             let destURL = filesURL(for: slug).appendingPathComponent(destName)
             try fm.createDirectory(at: filesURL(for: slug), withIntermediateDirectories: true)
             try fm.copyItem(at: sourceFileURL, to: destURL)
@@ -277,7 +316,7 @@ public final class BinderStore: Sendable {
 
         let body = "Attached file: \(sourceFileURL.lastPathComponent)\n"
         let clip = Clip(
-            id: id,
+            id: clipID,
             captured: captured,
             sourceApp: "Finder",
             sourceTitle: sourceFileURL.lastPathComponent,
@@ -296,12 +335,27 @@ public final class BinderStore: Sendable {
         return (clip, touched)
     }
 
+    /// Updates a clip's stored token count (e.g., after an opt-in precise Anthropic API count).
+    @discardableResult
+    public func updateClipTokens(project slug: String, clipID: String, tokens: Int, exact: Bool) throws -> String {
+        let (url, inArchive) = try findClipURL(project: slug, clipID: clipID, includeArchive: true)
+        var clip = try Clip.parse(from: String(contentsOf: url, encoding: .utf8))
+        clip.tokens = tokens
+        clip.tokensExact = exact
+        let serialized = try clip.serialize()
+        try BinderUtilities.writeAtomically(Data(serialized.utf8), to: url)
+        let folder = inArchive ? "archive" : "inbox"
+        return "\(slug)/\(folder)/\(url.lastPathComponent)"
+    }
+
     public func listInbox(project slug: String) throws -> [Clip] {
-        try listClips(in: inboxURL(for: slug))
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
+        return try listClips(in: inboxURL(for: slug))
     }
 
     public func listArchive(project slug: String) throws -> [Clip] {
-        try listClips(in: archiveURL(for: slug))
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
+        return try listClips(in: archiveURL(for: slug))
     }
 
     private func listClips(in directory: URL) throws -> [Clip] {
@@ -311,13 +365,19 @@ public final class BinderStore: Sendable {
             .filter { $0.pathExtension == "md" }
         var clips: [Clip] = []
         for url in urls {
-            let text = try String(contentsOf: url, encoding: .utf8)
-            clips.append(try Clip.parse(from: text))
+            // Skip malformed clip files so one corrupt file never breaks the project or MCP server.
+            guard let text = try? String(contentsOf: url, encoding: .utf8),
+                  let clip = try? Clip.parse(from: text) else {
+                continue
+            }
+            clips.append(clip)
         }
         return clips.sorted { $0.captured > $1.captured }
     }
 
     public func findClipURL(project slug: String, clipID: String, includeArchive: Bool = true) throws -> (url: URL, inArchive: Bool) {
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
+        try BinderUtilities.validateIdentifier(clipID, kind: "clip")
         let fm = FileManager.default
         let suffix = "-\(clipID).md"
 
@@ -339,15 +399,16 @@ public final class BinderStore: Sendable {
         return try Clip.parse(from: text)
     }
 
-    /// Files an inbox clip into a section (appending with `<!-- clip:<id> -->`) and moves the clip to `archive/`.
-    public func fileClip(project slug: String, clipID: String, intoSection sectionSlug: String) throws -> [String] {
+    /// Files an inbox clip into a section (appending or prepending with `<!-- clip:<id> -->`) and moves the clip to `archive/`.
+    public func fileClip(project slug: String, clipID: String, intoSection sectionSlug: String, position: String? = nil) throws -> [String] {
+        try BinderUtilities.validateIdentifier(sectionSlug, kind: "section")
         let (clipURL, inArchive) = try findClipURL(project: slug, clipID: clipID, includeArchive: false)
         guard !inArchive else {
             throw BinderError.clipNotFound(project: slug, clipID: clipID)
         }
         let clip = try Clip.parse(from: String(contentsOf: clipURL, encoding: .utf8))
         let section = try readSection(project: slug, section: sectionSlug)
-        let updated = SectionOperations.appendClip(clip, to: section.content)
+        let updated = SectionOperations.appendClip(clip, to: section.content, position: position)
 
         let sectionURL = sectionFileURL(project: slug, section: sectionSlug)
         try BinderUtilities.writeAtomically(Data(updated.utf8), to: sectionURL)
@@ -381,6 +442,7 @@ public final class BinderStore: Sendable {
     // MARK: - Sections
 
     public func readSection(project slug: String, section sectionSlug: String) throws -> SectionContent {
+        try BinderUtilities.validateIdentifier(sectionSlug, kind: "section")
         let config = try loadProjectConfig(slug: slug)
         guard let def = config.sections.first(where: { $0.slug == sectionSlug }) else {
             throw BinderError.sectionNotFound(project: slug, section: sectionSlug)

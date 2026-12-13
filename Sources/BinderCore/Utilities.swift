@@ -4,8 +4,8 @@ import Foundation
 public enum BinderUtilities {
     private static let idAlphabet = Array("0123456789abcdefghjkmnpqrstvwxyz")
 
-    /// Generates a short lowercase alphanumeric identifier (default 4 chars, e.g. `k3f9`).
-    public static func generateShortID(length: Int = 4, prefix: String = "") -> String {
+    /// Generates a lowercase alphanumeric identifier (default 8 chars, ~1 trillion space to avoid collisions).
+    public static func generateShortID(length: Int = 8, prefix: String = "") -> String {
         var chars = String()
         chars.reserveCapacity(prefix.count + length)
         chars.append(prefix)
@@ -14,6 +14,22 @@ public enum BinderUtilities {
             chars.append(idAlphabet[idx])
         }
         return chars
+    }
+
+    /// Validates project slugs, section slugs, clip IDs, and proposal IDs against path traversal.
+    public static func validateIdentifier(_ value: String, kind: String) throws {
+        guard !value.isEmpty, value.count <= 128, !value.hasPrefix(".") else {
+            throw BinderError.invalidIdentifier(kind: kind, value: value)
+        }
+        let valid = value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z")
+            || (scalar >= "A" && scalar <= "Z")
+            || (scalar >= "0" && scalar <= "9")
+            || scalar == "-" || scalar == "_"
+        }
+        guard valid else {
+            throw BinderError.invalidIdentifier(kind: kind, value: value)
+        }
     }
 
     /// Computes a short deterministic hex version hash (8 chars of SHA-256) for optimistic concurrency.

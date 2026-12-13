@@ -19,33 +19,35 @@ public struct SearchHit: Codable, Sendable, Equatable {
 
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-/// Rebuildable SQLite FTS5 search index in `.binder/index.sqlite` (WAL mode).
-/// `Binder.app` writes/rebuilds it; `binder-mcp` opens it read-only and falls back to direct file scan if absent.
-public final class SQLiteSearchIndex {
+/// Rebuildable SQLite FTS5 search index and token-count cache in `.binder/index.sqlite` (WAL mode).
+/// `Binder.app` writes/updates it incrementally; `binder-mcp` opens it read-only and falls back to direct file scan if absent.
+public final class SQLiteSearchIndex: Sendable {
     public let dbURL: URL
 
     public init(dbURL: URL) {
         self.dbURL = dbURL
     }
 
-    public func rebuild(from store: BinderStore) throws {
+    private func openWritable() throws -> OpaquePointer {
         try FileManager.default.createDirectory(
             at: dbURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
               let db else {
             throw BinderError.ioFailed("Could not open index.sqlite for writing")
         }
-        defer { sqlite3_close(db) }
-
+        sqlite3_busy_timeout(db, 1000)
         try exec(db, "PRAGMA journal_mode=WAL;")
         try exec(db, "PRAGMA synchronous=NORMAL;")
-        try exec(db, "DROP TABLE IF EXISTS documents;")
+        try ensureSchema(db)
+        return db
+    }
+
+    private func ensureSchema(_ db: OpaquePointer) throws {
         try exec(db, """
-            CREATE VIRTUAL TABLE documents USING fts5(
+            CREATE VIRTUAL TABLE IF NOT EXISTS documents USING fts5(
                 project UNINDEXED,
                 kind UNINDEXED,
                 doc_id UNINDEXED,
@@ -54,46 +56,162 @@ public final class SQLiteSearchIndex {
                 tokenize='unicode61'
             );
             """)
+        try exec(db, """
+            CREATE TABLE IF NOT EXISTS token_cache (
+                content_hash TEXT NOT NULL,
+                model TEXT NOT NULL,
+                tokens INTEGER NOT NULL,
+                PRIMARY KEY (content_hash, model)
+            );
+            """)
+    }
+
+    /// Rebuilds the full FTS5 documents table while preserving cached token counts.
+    public func rebuild(from store: BinderStore) throws {
+        let db = try openWritable()
+        defer { sqlite3_close(db) }
 
         try exec(db, "BEGIN TRANSACTION;")
-        var insertStmt: OpaquePointer?
-        let sql = "INSERT INTO documents(project, kind, doc_id, title, body) VALUES (?, ?, ?, ?, ?);"
-        guard sqlite3_prepare_v2(db, sql, -1, &insertStmt, nil) == SQLITE_OK, let stmt = insertStmt else {
+        do {
+            try exec(db, "DELETE FROM documents;")
+            var insertStmt: OpaquePointer?
+            let sql = "INSERT INTO documents(project, kind, doc_id, title, body) VALUES (?, ?, ?, ?, ?);"
+            guard sqlite3_prepare_v2(db, sql, -1, &insertStmt, nil) == SQLITE_OK, let stmt = insertStmt else {
+                throw BinderError.ioFailed("Failed to prepare FTS5 insert")
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            func insert(project: String, kind: String, id: String, title: String, body: String) {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, project, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 2, kind, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 3, id, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 4, title, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 5, body, -1, sqliteTransient)
+                sqlite3_step(stmt)
+            }
+
+            for slug in try store.listProjectSlugs() {
+                guard let sections = try? store.readAllSections(project: slug) else { continue }
+                for (_, section) in sections {
+                    insert(project: slug, kind: "section", id: section.slug, title: section.title, body: section.content)
+                }
+                for clip in (try? store.listInbox(project: slug)) ?? [] {
+                    let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                    let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
+                    insert(project: slug, kind: "inbox", id: clip.id, title: title, body: body)
+                }
+                for clip in (try? store.listArchive(project: slug)) ?? [] {
+                    let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                    let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
+                    insert(project: slug, kind: "archive", id: clip.id, title: title, body: body)
+                }
+            }
+            try exec(db, "COMMIT;")
+        } catch {
             _ = try? exec(db, "ROLLBACK;")
-            throw BinderError.ioFailed("Failed to prepare FTS5 insert")
+            throw error
+        }
+    }
+
+    /// Incrementally updates a single project's entries in FTS5 (fast, avoids reindexing unrelated projects).
+    public func reindexProject(_ slug: String, from store: BinderStore) throws {
+        let db = try openWritable()
+        defer { sqlite3_close(db) }
+
+        try exec(db, "BEGIN TRANSACTION;")
+        do {
+            var delStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "DELETE FROM documents WHERE project = ?;", -1, &delStmt, nil) == SQLITE_OK, let delStmt {
+                sqlite3_bind_text(delStmt, 1, slug, -1, sqliteTransient)
+                sqlite3_step(delStmt)
+                sqlite3_finalize(delStmt)
+            }
+
+            var insertStmt: OpaquePointer?
+            let sql = "INSERT INTO documents(project, kind, doc_id, title, body) VALUES (?, ?, ?, ?, ?);"
+            guard sqlite3_prepare_v2(db, sql, -1, &insertStmt, nil) == SQLITE_OK, let stmt = insertStmt else {
+                throw BinderError.ioFailed("Failed to prepare FTS5 insert")
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            func insert(kind: String, id: String, title: String, body: String) {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, slug, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 2, kind, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 3, id, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 4, title, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 5, body, -1, sqliteTransient)
+                sqlite3_step(stmt)
+            }
+
+            if let sections = try? store.readAllSections(project: slug) {
+                for (_, section) in sections {
+                    insert(kind: "section", id: section.slug, title: section.title, body: section.content)
+                }
+            }
+            for clip in (try? store.listInbox(project: slug)) ?? [] {
+                let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
+                insert(kind: "inbox", id: clip.id, title: title, body: body)
+            }
+            for clip in (try? store.listArchive(project: slug)) ?? [] {
+                let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
+                insert(kind: "archive", id: clip.id, title: title, body: body)
+            }
+
+            try exec(db, "COMMIT;")
+        } catch {
+            _ = try? exec(db, "ROLLBACK;")
+            throw error
+        }
+    }
+
+    // MARK: - Token Count Cache
+
+    public func cachedTokenCount(contentHash: String, model: String) -> Int? {
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 500)
+
+        var stmt: OpaquePointer?
+        let sql = "SELECT tokens FROM token_cache WHERE content_hash = ? AND model = ?;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, contentHash, -1, sqliteTransient)
+        sqlite3_bind_text(stmt, 2, model, -1, sqliteTransient)
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return Int(sqlite3_column_int64(stmt, 0))
+        }
+        return nil
+    }
+
+    public func storeTokenCount(contentHash: String, model: String, tokens: Int) throws {
+        let db = try openWritable()
+        defer { sqlite3_close(db) }
+
+        var stmt: OpaquePointer?
+        let sql = "INSERT OR REPLACE INTO token_cache(content_hash, model, tokens) VALUES (?, ?, ?);"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw BinderError.ioFailed("Failed to prepare token_cache upsert")
         }
         defer { sqlite3_finalize(stmt) }
 
-        func insert(project: String, kind: String, id: String, title: String, body: String) {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, project, -1, sqliteTransient)
-            sqlite3_bind_text(stmt, 2, kind, -1, sqliteTransient)
-            sqlite3_bind_text(stmt, 3, id, -1, sqliteTransient)
-            sqlite3_bind_text(stmt, 4, title, -1, sqliteTransient)
-            sqlite3_bind_text(stmt, 5, body, -1, sqliteTransient)
-            sqlite3_step(stmt)
-        }
-
-        for slug in try store.listProjectSlugs() {
-            let sections = try store.readAllSections(project: slug)
-            for (_, section) in sections {
-                insert(project: slug, kind: "section", id: section.slug, title: section.title, body: section.content)
-            }
-            for clip in try store.listInbox(project: slug) {
-                let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
-                let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
-                insert(project: slug, kind: "inbox", id: clip.id, title: title, body: body)
-            }
-            for clip in try store.listArchive(project: slug) {
-                let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
-                let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
-                insert(project: slug, kind: "archive", id: clip.id, title: title, body: body)
-            }
-        }
-
-        try exec(db, "COMMIT;")
+        sqlite3_bind_text(stmt, 1, contentHash, -1, sqliteTransient)
+        sqlite3_bind_text(stmt, 2, model, -1, sqliteTransient)
+        sqlite3_bind_int64(stmt, 3, Int64(tokens))
+        sqlite3_step(stmt)
     }
+
+    // MARK: - Search
 
     /// Queries `.binder/index.sqlite` in read-only mode. Returns `nil` if the database doesn't exist or cannot be queried.
     public func searchReadOnly(query: String, project: String? = nil, limit: Int = 20) -> [SearchHit]? {
@@ -144,12 +262,13 @@ public final class SQLiteSearchIndex {
 
         var hits: [SearchHit] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let p = columnString(stmt, 0)
-            let k = columnString(stmt, 1)
-            let id = columnString(stmt, 2)
-            let title = columnString(stmt, 3)
-            let snippet = columnString(stmt, 4)
-            hits.append(SearchHit(project: p, kind: k, id: id, title: title, snippet: snippet))
+            hits.append(SearchHit(
+                project: columnString(stmt, 0),
+                kind: columnString(stmt, 1),
+                id: columnString(stmt, 2),
+                title: columnString(stmt, 3),
+                snippet: columnString(stmt, 4)
+            ))
         }
         return hits
     }
@@ -182,13 +301,15 @@ extension BinderStore {
     public func search(query: String, project: String? = nil, limit: Int = 20) throws -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        if let project {
+            try BinderUtilities.validateIdentifier(project, kind: "project")
+        }
 
         let index = SQLiteSearchIndex(dbURL: indexSQLiteURL)
         if let ftsHits = index.searchReadOnly(query: trimmed, project: project, limit: limit) {
             return ftsHits
         }
 
-        // Direct filesystem fallback (works even when Binder.app has never built index.sqlite).
         let targetSlugs: [String]
         if let project {
             targetSlugs = [project]

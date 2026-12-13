@@ -32,25 +32,23 @@
 - Top-right non-activating floating `ReviewPanel` with stack navigation, rendered green/red diffs, inline **Edit** mode, reviewer notes, **Approve (`⌘↩`)**, **Reject**, **Later** (immediate `deferred` result), **Trust for 1 hour**, and **Approve All** batching for `ask`.
 - Menu bar pending badge count + **Proposals** tab in `MainWindowView`.
 
----
-
-## Next Up: Milestone 5 (v1 Polish)
-
-- [ ] **Optional precise token counting (Anthropic API)**:
-  - Opt-in toggle in Settings (off by default, with per-project override in `project.yaml`).
-  - Store Anthropic API key in macOS Keychain.
-  - Call Anthropic's token counting endpoint (verify current default model ID) for text, PDFs, and images; cache counts by `(contentHash, model)` in `.binder/index.sqlite` and tune `TokenEstimator` EMA ratio from exact counts.
-- [ ] **External-edit file watcher**:
-  - Watch `~/Binder/<project>/sections/` and `project.yaml` for edits made outside Binder (e.g., VS Code or Obsidian), reindex `.binder/index.sqlite`, refresh the UI, and commit explicit changed paths as an external edit.
-- [ ] **Proposal cleanup & polish**:
-  - Prune `.binder/proposals/` files older than 30 days on startup.
-  - Project settings UI inside the app (edit description, link/change `repo:` path, edit `context_pack` recipe and per-section policies without hand-editing `project.yaml`).
-  - Surface `appState.lastError` in a subtle non-blocking toast/banner in the main window.
-  - Add a "Delete Project" (or archive project) option if needed.
+### Milestone 5 — Hardening & v1 Polish (Completed)
+- **Code Review Hardening**:
+  - `GitRepository`: filters untracked nonexistent paths before `git add -A -- <paths>` (fixes immediate capture-and-file commits) and drains stdout/stderr concurrently (no pipe deadlocks).
+  - `ProposalApplier`: in-memory multi-op simulation + file-snapshot rollback for true all-or-nothing execution and dependent multi-op proposals (`create_section` → `update_section` → `file_clip`), plus unified contextual diffs with expandable full-diff display in `ReviewPanel`.
+  - Pure `ProposalPolicyEngine` in `BinderCore`: project-scoped `(agent, project, op)` 1-hour trust windows and in-request batched `add_clip` burst cap.
+  - Security & reliability: random-nonce `<untrusted-clip-...>` tags, strict identifier validation against path traversal, 8-char collision-free IDs, single-instance `AppLock` enforcement + idempotent `release()`, malformed-file resilience, background proposal apply & incremental per-project FTS5 reindexing, cached image thumbnails, improved `⌘C` clipboard restore, CommonMark `<...>` file links, ambiguous-edit rejection, Revert confirmation with touched files, ad-hoc codesigning in `bundle-app.sh`, and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Optional Precise Token Counting (Anthropic API)**:
+  - Opt-in toggle + model ID + Keychain-stored API key in Settings, per-project opt-out (`precise_token_counting: false`), support for text, PDFs, and images, SQLite `token_cache` inside `.binder/index.sqlite`, and persisted EMA tuning of the offline `charsPerToken` ratio.
+- **External-Edit File Watcher**:
+  - `ExternalEditWatcher` detects edits made outside Binder (VS Code / Obsidian) to `sections/` and `project.yaml`, incrementally reindexes FTS5, commits explicit changed paths as `[external]`, and triggers dirty-draft conflict protection in the editor instead of overwriting unsaved text.
+- **Project Settings & Polish**:
+  - Gear button in `MainWindowView` (and right-click on projects) opens `ProjectSettingsSheet` (edit name, description, `repo:` path, context pack budget/include, per-project token counting, and per-op policies); right-click **Delete Project…** with confirmation.
+  - Dismissible error banner surfacing `appState.lastError`, dirty-draft switch confirmation, and automatic 30-day pruning of decided `.binder/proposals/` files.
 
 ---
 
-## Post-v1 / Later
+## Next Up: Post-v1 / Later
 
 - **Secrets vault for agents**: Keychain-backed secrets never exposed in notes; agents request scoped command/HTTP execution with Touch ID approval and output redaction.
 - **Semantic search**: Local embeddings (Ollama / LM Studio) stored in `index.sqlite` alongside FTS5.
@@ -65,7 +63,7 @@
 ## Developer Notes for Future Sessions
 
 - **Toolchain**: Built for macOS 14+ with Swift 6+ via **Xcode Command Line Tools** (no full `Xcode.app` required). Because CLT omits `XCTest`, `Testing.framework`, and `PreviewsMacros`:
-  - `BinderCoreTests` is an executable test runner (`swift run BinderCoreTests`, currently 11/11 passing).
+  - `BinderCoreTests` is an executable test runner (`swift run BinderCoreTests`, currently 15/15 passing).
   - Global hotkeys use a zero-dependency Carbon `RegisterEventHotKey` wrapper (`GlobalHotKeyManager.swift`) rather than `KeyboardShortcuts`.
   - Release bundling uses `./scripts/bundle-app.sh` (builds `BinderApp` and `binder-mcp` separately—`swift build` only accepts one `--product` per call).
 - **Swift 6 Concurrency**: Any `DispatchSource` callback on a `@MainActor` class (like `ProposalWatcher`) must use `queue: DispatchQueue.main` to avoid Swift 6 executor assertion traps.

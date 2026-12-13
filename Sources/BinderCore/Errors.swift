@@ -8,6 +8,8 @@ public enum BinderError: Error, LocalizedError, Sendable, Equatable {
     case clipNotFound(project: String, clipID: String)
     case staleVersion(section: String, expected: String, actual: String)
     case editTargetNotFound(section: String, target: String)
+    case editTargetAmbiguous(section: String, target: String, count: Int)
+    case invalidIdentifier(kind: String, value: String)
     case invalidFrontmatter(String)
     case invalidProjectConfig(String)
     case invalidOperation(String)
@@ -30,6 +32,10 @@ public enum BinderError: Error, LocalizedError, Sendable, Equatable {
             return "Section '\(section)' changed since it was read (expected \(expected), actual \(actual))"
         case .editTargetNotFound(let section, let target):
             return "Could not find target text in section '\(section)': \(target.prefix(60))"
+        case .editTargetAmbiguous(let section, let target, let count):
+            return "Target text matched \(count) times in section '\(section)'; provide more surrounding context: \(target.prefix(60))"
+        case .invalidIdentifier(let kind, let value):
+            return "Invalid \(kind) identifier '\(value)' (allowed: letters, digits, '-' and '_')"
         case .invalidFrontmatter(let reason):
             return "Invalid clip frontmatter: \(reason)"
         case .invalidProjectConfig(let reason):

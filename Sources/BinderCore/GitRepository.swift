@@ -26,7 +26,6 @@ public struct GitRepository: Sendable {
         if !FileManager.default.fileExists(atPath: gitDir.path) {
             try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
             _ = try runGit(["init", "-b", "main"])
-            // Ensure local author identity exists so commits never fail in clean environments.
             if (try? runGit(["config", "user.name"]))?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
                 _ = try runGit(["config", "user.name", "Binder"])
             }
@@ -37,7 +36,8 @@ public struct GitRepository: Sendable {
     }
 
     /// Stages ONLY the specified relative paths (supporting adds, edits, and deletions)
-    /// and creates one commit. Never runs an unscoped `git add -A`.
+    /// and creates one commit. Drops paths that neither exist on disk nor are tracked by git
+    /// so filing/archiving/deleting a fresh uncommitted clip never causes a git pathspec error.
     @discardableResult
     public func commit(paths: [String], actor: String, reason: String) throws -> String {
         let uniquePaths = Array(Set(paths)).sorted()
@@ -46,21 +46,52 @@ public struct GitRepository: Sendable {
         }
 
         try initializeIfNeeded()
-        _ = try runGit(["add", "-A", "--"] + uniquePaths)
 
-        let staged = try runGit(["diff", "--cached", "--name-only", "--"] + uniquePaths)
+        let fm = FileManager.default
+        var stageablePaths: [String] = []
+        for rel in uniquePaths {
+            let absPath = rootURL.appendingPathComponent(rel).path
+            if fm.fileExists(atPath: absPath) {
+                stageablePaths.append(rel)
+            } else if isTracked(path: rel) {
+                stageablePaths.append(rel)
+            }
+        }
+
+        guard !stageablePaths.isEmpty else {
+            return (try? headHash()) ?? ""
+        }
+
+        _ = try runGit(["add", "-A", "--"] + stageablePaths)
+
+        let staged = try runGit(["diff", "--cached", "--name-only", "--"] + stageablePaths)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !staged.isEmpty else {
-            return try headHash()
+            return (try? headHash()) ?? ""
         }
 
         let message = "[\(actor)] \(reason)"
-        _ = try runGit(["commit", "-m", message, "--"] + uniquePaths)
+        _ = try runGit(["commit", "-m", message, "--"] + stageablePaths)
         return try headHash()
+    }
+
+    public func isTracked(path relativePath: String) -> Bool {
+        guard let output = try? runGit(["ls-files", "--", relativePath]) else {
+            return false
+        }
+        return !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public func headHash() throws -> String {
         try runGit(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns the list of relative file paths touched by a commit (for Revert confirmations).
+    public func touchedFiles(forCommit commitHash: String) -> [String] {
+        guard let out = try? runGit(["diff-tree", "--no-commit-id", "--name-only", "-r", commitHash]) else {
+            return []
+        }
+        return out.components(separatedBy: "\n").filter { !$0.isEmpty }
     }
 
     /// Lists recent commits, optionally scoped to a single project folder.
@@ -103,12 +134,12 @@ public struct GitRepository: Sendable {
             _ = try runGit(["revert", "--no-edit", commitHash])
             return try headHash()
         } catch {
-            // Abort a conflicted revert so the working tree isn't left wedged.
             _ = try? runGit(["revert", "--abort"])
             throw error
         }
     }
 
+    /// Runs git while concurrently draining stdout and stderr pipes to prevent pipe-buffer deadlocks.
     @discardableResult
     private func runGit(_ arguments: [String]) throws -> String {
         let process = Process()
@@ -127,12 +158,30 @@ public struct GitRepository: Sendable {
             throw BinderError.ioFailed("Failed to launch git: \(error.localizedDescription)")
         }
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        final class Box: @unchecked Sendable {
+            var data = Data()
+        }
+        let outBox = Box()
+        let errBox = Box()
+        let group = DispatchGroup()
 
-        let stdout = String(data: outData, encoding: .utf8) ?? ""
-        let stderr = String(data: errData, encoding: .utf8) ?? ""
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        process.waitUntilExit()
+        group.wait()
+
+        let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
+        let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
 
         guard process.terminationStatus == 0 else {
             throw BinderError.gitFailed(

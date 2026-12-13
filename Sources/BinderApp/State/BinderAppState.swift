@@ -11,6 +11,7 @@ final class BinderAppState {
     let commitScheduler: CaptureCommitScheduler
     let hotKeyManager: GlobalHotKeyManager
     let proposalWatcher: ProposalWatcher
+    let externalEditWatcher: ExternalEditWatcher
     private var appLock: AppLock?
 
     var projects: [ProjectSummary] = []
@@ -34,6 +35,16 @@ final class BinderAppState {
             applyDockVisibility()
         }
     }
+    var preciseTokenCountingEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(preciseTokenCountingEnabled, forKey: preciseTokenCountingKey)
+        }
+    }
+    var preciseTokenModel: String {
+        didSet {
+            UserDefaults.standard.set(preciseTokenModel, forKey: preciseTokenModelKey)
+        }
+    }
     var lastError: String?
 
     var onRequestOpenCapture: ((CapturedInput?, URL?) -> Void)?
@@ -41,40 +52,72 @@ final class BinderAppState {
     private let recentKey = "binder.recentProjectSlugs"
     private let alwaysShowSectionPickerKey = "binder.alwaysShowSectionPicker"
     private let showInDockKey = "binder.showInDock"
+    private let preciseTokenCountingKey = "binder.preciseTokenCounting"
+    private let preciseTokenModelKey = "binder.preciseTokenModel"
+    private let tunedCharsPerTokenKey = "binder.tunedCharsPerToken"
 
-    init(rootURL: URL? = nil) {
-        let store = BinderStore(rootURL: rootURL)
+    init(rootURL: URL? = nil, existingLock: AppLock? = nil) {
+        let savedRatio = UserDefaults.standard.double(forKey: "binder.tunedCharsPerToken")
+        let estimator = TokenEstimator(charsPerToken: savedRatio > 0 ? savedRatio : 3.0)
+        let store = BinderStore(rootURL: rootURL, estimator: estimator)
         self.store = store
         self.git = GitRepository(rootURL: store.rootURL)
         self.commitScheduler = CaptureCommitScheduler(git: self.git)
         self.hotKeyManager = GlobalHotKeyManager()
         var quietCheck: () -> Bool = { false }
         self.proposalWatcher = ProposalWatcher(store: store, git: self.git, isQuietMode: { quietCheck() })
+        self.externalEditWatcher = ExternalEditWatcher(store: store, git: self.git)
         self.recentProjectSlugs = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
+
         if UserDefaults.standard.object(forKey: alwaysShowSectionPickerKey) == nil {
             self.alwaysShowSectionPicker = true
         } else {
             self.alwaysShowSectionPicker = UserDefaults.standard.bool(forKey: alwaysShowSectionPickerKey)
         }
         self.showInDock = UserDefaults.standard.bool(forKey: showInDockKey)
+        self.preciseTokenCountingEnabled = UserDefaults.standard.bool(forKey: preciseTokenCountingKey)
+        self.preciseTokenModel = UserDefaults.standard.string(forKey: preciseTokenModelKey) ?? AnthropicTokenCounter.defaultModel
 
         quietCheck = { [weak self] in self?.quietMode ?? false }
+
+        self.commitScheduler.onError = { [weak self] msg in
+            self?.lastError = msg
+        }
+        self.commitScheduler.onCommitted = { [weak self] in
+            self?.refreshSelectedProject()
+        }
         self.proposalWatcher.onStoreMutated = { [weak self] in
+            self?.externalEditWatcher.refreshBaseline()
             self?.refreshAll()
+        }
+        self.proposalWatcher.onError = { [weak self] msg in
+            self?.lastError = msg
+        }
+        self.externalEditWatcher.onExternalEditDetected = { [weak self] _ in
+            self?.refreshAll()
+        }
+        self.externalEditWatcher.onError = { [weak self] msg in
+            self?.lastError = msg
         }
 
         do {
             try store.initializeIfNeeded()
-            self.appLock = try? AppLock.acquire(at: store.appLockURL, quietMode: false)
+            if let existingLock {
+                self.appLock = existingLock
+            } else {
+                self.appLock = try? AppLock.acquire(at: store.appLockURL, quietMode: false)
+            }
         } catch {
             self.lastError = error.localizedDescription
         }
 
         refreshAll()
         self.proposalWatcher.start()
+        self.externalEditWatcher.start()
     }
 
     func shutdown() {
+        externalEditWatcher.stop()
         proposalWatcher.stop()
         commitScheduler.flushNow()
         appLock?.release()
@@ -115,6 +158,10 @@ final class BinderAppState {
         try? appLock?.update(quietMode: quietMode)
     }
 
+    func clearError() {
+        lastError = nil
+    }
+
     var orderedProjectsForPicker: [ProjectSummary] {
         let rank = Dictionary(uniqueKeysWithValues: recentProjectSlugs.enumerated().map { ($1, $0) })
         return projects.sorted { lhs, rhs in
@@ -138,7 +185,6 @@ final class BinderAppState {
                 selectedProjectSlug = orderedProjectsForPicker.first?.slug
             }
             refreshSelectedProject()
-            lastError = nil
         } catch {
             lastError = error.localizedDescription
         }
@@ -179,7 +225,81 @@ final class BinderAppState {
                 projectFiles = []
             }
             historyCommits = try git.log(projectSlug: slug, limit: 50)
-            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func reindexProjectInBackground(_ slug: String) {
+        let storeRef = store
+        Task.detached(priority: .utility) {
+            try? SQLiteSearchIndex(dbURL: storeRef.indexSQLiteURL).reindexProject(slug, from: storeRef)
+        }
+    }
+
+    private func countClipPreciselyIfEnabled(project slug: String, clip: Clip) {
+        guard preciseTokenCountingEnabled else { return }
+        guard let config = try? store.loadProjectConfig(slug: slug),
+              config.preciseTokenCounting != false else { return }
+        guard let apiKey = KeychainHelper.loadAnthropicAPIKey(), !apiKey.isEmpty else { return }
+
+        let model = preciseTokenModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? AnthropicTokenCounter.defaultModel
+            : preciseTokenModel
+        let storeRef = store
+        let ratioKey = tunedCharsPerTokenKey
+
+        Task.detached(priority: .utility) { [weak self] in
+            let cache = SQLiteSearchIndex(dbURL: storeRef.indexSQLiteURL)
+            let counter = AnthropicTokenCounter(apiKey: apiKey, model: model, cache: cache)
+            do {
+                let exact: Int
+                var textCharCountForTuning: Int?
+
+                if clip.kind == .file, let fileRef = clip.file, !fileRef.isEmpty {
+                    let fileURL = fileRef.hasPrefix("/")
+                        ? URL(fileURLWithPath: fileRef)
+                        : storeRef.projectURL(for: slug).appendingPathComponent(fileRef)
+                    let ext = fileURL.pathExtension.lowercased()
+                    if ext == "pdf", let data = try? Data(contentsOf: fileURL) {
+                        exact = try await counter.countMedia(data: data, mimeType: "application/pdf", isPDF: true)
+                    } else if let mime = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"][ext],
+                              let data = try? Data(contentsOf: fileURL) {
+                        exact = try await counter.countMedia(data: data, mimeType: mime, isPDF: false)
+                    } else {
+                        exact = try await counter.countText(clip.body)
+                    }
+                } else {
+                    exact = try await counter.countText(clip.body)
+                    textCharCountForTuning = clip.body.count
+                }
+
+                _ = try? storeRef.updateClipTokens(project: slug, clipID: clip.id, tokens: exact, exact: true)
+                if let chars = textCharCountForTuning, chars > 20, exact > 0 {
+                    let tuned = storeRef.estimator.tuned(sampleCharCount: chars, exactTokens: exact)
+                    UserDefaults.standard.set(tuned.charsPerToken, forKey: ratioKey)
+                }
+                await MainActor.run {
+                    self?.refreshSelectedProject()
+                }
+            } catch {
+                // Silent fallback to offline estimate on network error.
+            }
+        }
+    }
+
+    func deleteProject(slug: String) {
+        do {
+            let touched = try store.deleteProject(slug: slug)
+            _ = try git.commit(paths: touched, actor: "user", reason: "Delete project \(slug)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
+            recentProjectSlugs.removeAll { $0 == slug }
+            UserDefaults.standard.set(recentProjectSlugs, forKey: recentKey)
+            if selectedProjectSlug == slug {
+                selectedProjectSlug = nil
+            }
+            refreshAll()
         } catch {
             lastError = error.localizedDescription
         }
@@ -194,8 +314,21 @@ final class BinderAppState {
                 repo: (cleanRepo?.isEmpty ?? true) ? nil : cleanRepo
             )
             _ = try git.commit(paths: touched, actor: "user", reason: "Create project \(name)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
             markProjectUsed(slug)
             selectedProjectSlug = slug
+            refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func updateProjectConfig(slug: String, config: ProjectConfig) {
+        do {
+            let path = try store.saveProjectConfig(config, slug: slug)
+            _ = try git.commit(paths: [path], actor: "user", reason: "Update project settings for \(slug)")
+            externalEditWatcher.refreshBaseline()
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -222,9 +355,12 @@ final class BinderAppState {
             if let sectionSlug {
                 let touched = try store.fileClip(project: slug, clipID: clip.id, intoSection: sectionSlug)
                 _ = try git.commit(paths: touched, actor: "user", reason: "Capture and file clip \(clip.id) into \(sectionSlug)")
+                externalEditWatcher.refreshBaseline()
             } else {
                 commitScheduler.enqueue(project: slug, paths: [path])
             }
+            reindexProjectInBackground(slug)
+            countClipPreciselyIfEnabled(project: slug, clip: clip)
             markProjectUsed(slug)
             refreshAll()
         } catch {
@@ -244,9 +380,12 @@ final class BinderAppState {
                 let fileTouched = try store.fileClip(project: slug, clipID: clip.id, intoSection: sectionSlug)
                 let allPaths = Array(Set(touched + fileTouched))
                 _ = try git.commit(paths: allPaths, actor: "user", reason: "Capture and file \(fileURL.lastPathComponent) into \(sectionSlug)")
+                externalEditWatcher.refreshBaseline()
             } else {
                 commitScheduler.enqueue(project: slug, paths: touched)
             }
+            reindexProjectInBackground(slug)
+            countClipPreciselyIfEnabled(project: slug, clip: clip)
             markProjectUsed(slug)
             refreshAll()
         } catch {
@@ -270,6 +409,8 @@ final class BinderAppState {
         do {
             let touched = try store.fileClip(project: slug, clipID: clipID, intoSection: sectionSlug)
             _ = try git.commit(paths: touched, actor: "user", reason: "File clip \(clipID) into \(sectionSlug)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -285,6 +426,8 @@ final class BinderAppState {
                 newContent: content
             )
             _ = try git.commit(paths: [path], actor: "user", reason: "Edit \(sectionSlug)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -301,6 +444,8 @@ final class BinderAppState {
                 style: style == .log ? .log : nil
             )
             _ = try git.commit(paths: touched, actor: "user", reason: "Add section \(cleanTitle)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -311,6 +456,8 @@ final class BinderAppState {
         do {
             let path = try store.renameSection(project: slug, section: sectionSlug, newTitle: newTitle)
             _ = try git.commit(paths: [path], actor: "user", reason: "Rename section \(sectionSlug) to \(newTitle)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -326,6 +473,7 @@ final class BinderAppState {
         do {
             let path = try store.reorderSections(project: slug, order: slugs)
             _ = try git.commit(paths: [path], actor: "user", reason: "Reorder sections")
+            externalEditWatcher.refreshBaseline()
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -336,6 +484,8 @@ final class BinderAppState {
         do {
             let touched = try store.deleteSection(project: slug, section: sectionSlug, baseVersion: baseVersion)
             _ = try git.commit(paths: touched, actor: "user", reason: "Delete section \(sectionSlug)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -345,6 +495,10 @@ final class BinderAppState {
     func revertCommit(_ commit: GitCommit) {
         do {
             _ = try git.revert(commitHash: commit.hash)
+            externalEditWatcher.refreshBaseline()
+            if let slug = selectedProjectSlug {
+                reindexProjectInBackground(slug)
+            }
             refreshAll()
         } catch {
             lastError = error.localizedDescription

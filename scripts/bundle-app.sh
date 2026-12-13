@@ -122,5 +122,10 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
+# Ad-hoc sign the app bundle so macOS Accessibility permissions remain stable across rebuilds.
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
 echo "Bundled: $APP_DIR"
 echo "Run with: open \"$APP_DIR\""

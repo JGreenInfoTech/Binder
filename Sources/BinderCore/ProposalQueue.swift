@@ -14,9 +14,10 @@ public struct AppLockState: Codable, Sendable, Equatable {
 }
 
 /// Holds an advisory `flock` on `.binder/app.lock` while Binder.app is running,
-/// allowing `binder-mcp` to detect whether the app is live or in Quiet Mode without IPC.
+/// allowing `binder-mcp` to detect whether the app is live or in Quiet Mode without IPC,
+/// and preventing a second Binder.app instance from processing duplicate proposals.
 public final class AppLock {
-    private let fd: Int32
+    private var fd: Int32
     public let lockURL: URL
 
     private init(fd: Int32, lockURL: URL) {
@@ -44,6 +45,7 @@ public final class AppLock {
     }
 
     public func update(quietMode: Bool) throws {
+        guard fd >= 0 else { return }
         let state = AppLockState(pid: getpid(), quietMode: quietMode, updatedAt: Date())
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -56,23 +58,26 @@ public final class AppLock {
         }
     }
 
+    /// Idempotent release so calling `release()` explicitly before `deinit` never closes a reused fd twice.
     public func release() {
-        flock(fd, LOCK_UN)
-        close(fd)
+        guard fd >= 0 else { return }
+        let current = fd
+        fd = -1
+        flock(current, LOCK_UN)
+        close(current)
     }
 
     deinit {
         release()
     }
 
-    /// Non-blocking probe used by `binder-mcp` to check whether Binder.app is running and its Quiet Mode state.
+    /// Non-blocking probe used by `binder-mcp` and second app launches.
     public static func inspect(at lockURL: URL) -> (isRunning: Bool, state: AppLockState?) {
         let fd = open(lockURL.path, O_RDONLY)
         guard fd >= 0 else { return (false, nil) }
         defer { close(fd) }
 
         if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-            // We acquired the lock, meaning Binder.app is NOT running.
             flock(fd, LOCK_UN)
             return (false, nil)
         }
@@ -109,12 +114,14 @@ public struct ProposalQueue: Sendable {
         self.proposalsURL = proposalsURL
     }
 
-    public func requestURL(for id: String) -> URL {
-        proposalsURL.appendingPathComponent("\(id).request.json")
+    public func requestURL(for id: String) throws -> URL {
+        try BinderUtilities.validateIdentifier(id, kind: "proposal")
+        return proposalsURL.appendingPathComponent("\(id).request.json")
     }
 
-    public func resultURL(for id: String) -> URL {
-        proposalsURL.appendingPathComponent("\(id).result.json")
+    public func resultURL(for id: String) throws -> URL {
+        try BinderUtilities.validateIdentifier(id, kind: "proposal")
+        return proposalsURL.appendingPathComponent("\(id).result.json")
     }
 
     private func makeEncoder() -> JSONEncoder {
@@ -130,31 +137,54 @@ public struct ProposalQueue: Sendable {
         return dec
     }
 
+    /// Generates a collision-free proposal ID inside `proposalsURL`.
+    public func generateUniqueProposalID() -> String {
+        let fm = FileManager.default
+        for _ in 0..<16 {
+            let candidate = BinderUtilities.generateShortID(length: 8, prefix: "p_")
+            let reqPath = proposalsURL.appendingPathComponent("\(candidate).request.json").path
+            if !fm.fileExists(atPath: reqPath) {
+                return candidate
+            }
+        }
+        return "p_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+    }
+
     public func submit(_ request: ProposalRequest) throws {
+        let url = try requestURL(for: request.id)
         let data = try makeEncoder().encode(request)
-        try BinderUtilities.writeAtomically(data, to: requestURL(for: request.id))
+        try BinderUtilities.writeAtomically(data, to: url)
     }
 
     public func writeResult(_ result: ProposalResult) throws {
+        let url = try resultURL(for: result.id)
         let data = try makeEncoder().encode(result)
-        try BinderUtilities.writeAtomically(data, to: resultURL(for: result.id))
+        try BinderUtilities.writeAtomically(data, to: url)
+    }
+
+    public func deleteResult(id: String) throws {
+        let url = try resultURL(for: id)
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
     }
 
     public func readRequest(id: String) throws -> ProposalRequest? {
-        let url = requestURL(for: id)
+        let url = try requestURL(for: id)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let data = try Data(contentsOf: url)
         return try makeDecoder().decode(ProposalRequest.self, from: data)
     }
 
     public func readResult(id: String) throws -> ProposalResult? {
-        let url = resultURL(for: id)
+        let url = try resultURL(for: id)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let data = try Data(contentsOf: url)
         return try makeDecoder().decode(ProposalResult.self, from: data)
     }
 
-    /// Returns all submitted requests that do not yet have a corresponding `.result.json`, oldest first.
+    /// Returns all valid submitted requests that do not yet have a corresponding `.result.json`, oldest first.
+    /// Malformed request files are skipped instead of aborting the queue.
     public func listPendingRequests() throws -> [ProposalRequest] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: proposalsURL.path) else { return [] }
@@ -166,11 +196,14 @@ public struct ProposalQueue: Sendable {
         for url in urls {
             let name = url.lastPathComponent
             let id = String(name.dropLast(".request.json".count))
-            if fm.fileExists(atPath: resultURL(for: id).path) {
+            guard let resURL = try? resultURL(for: id), !fm.fileExists(atPath: resURL.path) else {
                 continue
             }
-            let data = try Data(contentsOf: url)
-            pending.append(try decoder.decode(ProposalRequest.self, from: data))
+            guard let data = try? Data(contentsOf: url),
+                  let req = try? decoder.decode(ProposalRequest.self, from: data) else {
+                continue
+            }
+            pending.append(req)
         }
         return pending.sorted { $0.created < $1.created }
     }
@@ -193,5 +226,38 @@ public struct ProposalQueue: Sendable {
             records.append(ProposalRecord(request: req, result: res))
         }
         return Array(records.sorted { $0.request.created > $1.request.created }.prefix(limit))
+    }
+
+    /// Removes decided proposal request/result files older than `olderThanDays` (default 30 days).
+    @discardableResult
+    public func pruneOldProposals(olderThanDays days: Int = 30, now: Date = Date()) -> Int {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: proposalsURL.path),
+              let urls = try? fm.contentsOfDirectory(at: proposalsURL, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return 0
+        }
+        let cutoff = now.addingTimeInterval(-TimeInterval(days * 24 * 60 * 60))
+        let decoder = makeDecoder()
+        var removed = 0
+
+        for url in urls where url.lastPathComponent.hasSuffix(".request.json") {
+            let id = String(url.lastPathComponent.dropLast(".request.json".count))
+            guard let resURL = try? resultURL(for: id), fm.fileExists(atPath: resURL.path) else {
+                continue // Never prune undecided pending proposals
+            }
+            let createdDate: Date
+            if let data = try? Data(contentsOf: url),
+               let req = try? decoder.decode(ProposalRequest.self, from: data) {
+                createdDate = req.created
+            } else {
+                createdDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? now
+            }
+            if createdDate < cutoff {
+                try? fm.removeItem(at: url)
+                try? fm.removeItem(at: resURL)
+                removed += 1
+            }
+        }
+        return removed
     }
 }

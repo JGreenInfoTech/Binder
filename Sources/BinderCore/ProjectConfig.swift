@@ -155,6 +155,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var name: String
     public var description: String
     public var repo: String?
+    public var preciseTokenCounting: Bool?
     public var sections: [SectionDefinition]
     public var contextPack: ContextPackRecipe
     public var policies: ProjectPolicies
@@ -163,6 +164,7 @@ public struct ProjectConfig: Sendable, Equatable {
         name: String,
         description: String = "",
         repo: String? = nil,
+        preciseTokenCounting: Bool? = nil,
         sections: [SectionDefinition] = ProjectConfig.defaultSections,
         contextPack: ContextPackRecipe = ContextPackRecipe(),
         policies: ProjectPolicies = ProjectPolicies()
@@ -170,6 +172,7 @@ public struct ProjectConfig: Sendable, Equatable {
         self.name = name
         self.description = description
         self.repo = repo
+        self.preciseTokenCounting = preciseTokenCounting
         self.sections = sections
         self.contextPack = contextPack
         self.policies = policies
@@ -187,6 +190,7 @@ public struct ProjectConfig: Sendable, Equatable {
         var name: String
         var description: String?
         var repo: String?
+        var precise_token_counting: Bool?
         var sections: [SectionDefinition]
         var context_pack: ContextPackRecipe?
         var policies: [String: String]?
@@ -205,6 +209,7 @@ public struct ProjectConfig: Sendable, Equatable {
             name: raw.name,
             description: raw.description ?? "",
             repo: raw.repo,
+            preciseTokenCounting: raw.precise_token_counting,
             sections: raw.sections,
             contextPack: raw.context_pack ?? ContextPackRecipe(),
             policies: policies
@@ -216,6 +221,7 @@ public struct ProjectConfig: Sendable, Equatable {
             name: name,
             description: description,
             repo: repo,
+            precise_token_counting: preciseTokenCounting,
             sections: sections,
             context_pack: contextPack,
             policies: policies.toRawDictionary()

@@ -49,22 +49,36 @@ public struct LogEntry: Sendable, Equatable {
 
 public enum SectionOperations {
     /// Applies search-and-replace hunks sequentially to section content.
+    /// Rejects targets that match zero times or more than once to avoid ambiguous edits.
     public static func applyEdits(_ edits: [SectionEdit], to content: String, sectionSlug: String) throws -> String {
         var result = content
         for edit in edits {
-            guard let range = result.range(of: edit.find) else {
+            guard !edit.find.isEmpty else {
+                throw BinderError.invalidOperation("Edit 'find' string cannot be empty in section '\(sectionSlug)'")
+            }
+            var matches: [Range<String.Index>] = []
+            var searchStart = result.startIndex
+            while let range = result.range(of: edit.find, range: searchStart..<result.endIndex) {
+                matches.append(range)
+                searchStart = range.upperBound
+            }
+            if matches.isEmpty {
                 throw BinderError.editTargetNotFound(section: sectionSlug, target: edit.find)
             }
-            result.replaceSubrange(range, with: edit.replace)
+            if matches.count > 1 {
+                throw BinderError.editTargetAmbiguous(section: sectionSlug, target: edit.find, count: matches.count)
+            }
+            result.replaceSubrange(matches[0], with: edit.replace)
         }
         return result
     }
 
     private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic"]
 
-    /// Appends a clip's text (or markdown image/link for file clips) to a section
+    /// Appends (or prepends when `position == "top"`) a clip's text or markdown media link to a section
     /// with an invisible provenance marker `<!-- clip:<id> -->`.
-    public static func appendClip(_ clip: Clip, to sectionContent: String) -> String {
+    /// Wraps link destinations containing spaces in `<...>` per CommonMark.
+    public static func appendClip(_ clip: Clip, to sectionContent: String, position: String? = nil) -> String {
         var block = "<!-- clip:\(clip.id) -->\n"
         if let note = clip.note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             block += "> \(note)\n\n"
@@ -74,10 +88,11 @@ public enum SectionOperations {
             let url = URL(fileURLWithPath: fileRef)
             let name = clip.sourceTitle ?? url.lastPathComponent
             let relPath = fileRef.hasPrefix("/") ? fileRef : "../\(fileRef)"
+            let formattedDest = relPath.contains(" ") ? "<\(relPath)>" : relPath
             if imageExtensions.contains(url.pathExtension.lowercased()) {
-                block += "![\(name)](\(relPath))"
+                block += "![\(name)](\(formattedDest))"
             } else {
-                block += "[\(name)](\(relPath))"
+                block += "[\(name)](\(formattedDest))"
             }
         } else {
             block += clip.body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,6 +101,18 @@ public enum SectionOperations {
         let trimmedExisting = sectionContent.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedExisting.isEmpty {
             return block + "\n"
+        }
+        if position?.lowercased() == "top" {
+            // Insert right after a leading H1 title if present, otherwise at the very top.
+            let lines = trimmedExisting.components(separatedBy: "\n")
+            if let first = lines.first, first.hasPrefix("# ") {
+                let rest = lines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if rest.isEmpty {
+                    return first + "\n\n" + block + "\n"
+                }
+                return first + "\n\n" + block + "\n\n" + rest + "\n"
+            }
+            return block + "\n\n" + trimmedExisting + "\n"
         }
         return trimmedExisting + "\n\n" + block + "\n"
     }

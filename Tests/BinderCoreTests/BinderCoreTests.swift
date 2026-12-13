@@ -33,7 +33,11 @@ struct BinderCoreTestRunner {
             ("Git explicit-path staging isolates uncommitted captures during commit and revert", testGitExplicitPathCommitsAndRevertIsolation),
             ("SQLite FTS5 search (WAL read-only) and direct-file fallback", testSearchFTS5AndFallback),
             ("ClipMediaReader reads image base64 and plain-text file clips", testClipMediaReader),
-            ("ProposalApplier atomic apply, stale rejection, expiry, and diffs", testProposalApplierAtomicityAndDiffs)
+            ("ProposalApplier atomic apply, stale rejection, expiry, and diffs", testProposalApplierAtomicityAndDiffs),
+            ("Uncommitted clip capture-and-file commits cleanly without git pathspec error", testUncommittedClipFileAndCommit),
+            ("Dependent and conflicting multi-op proposals are truly all-or-nothing", testMultiOpDependentAndConflictingProposals),
+            ("ProposalPolicyEngine scopes trust by project and caps batched add_clip bursts", testProposalPolicyEngineTrustAndBatchedBurst),
+            ("Path traversal rejection, malformed file tolerance, ambiguous edit, and token cache", testSecurityResilienceAndPolish)
         ]
 
         var passed = 0
@@ -447,5 +451,150 @@ struct BinderCoreTestRunner {
         )
         let expiredRes = applier.apply(expiredReq)
         try expect(expiredRes.status == .expired)
+    }
+
+    static func testUncommittedClipFileAndCommit() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let git = GitRepository(rootURL: tempDir)
+        let (_, _, projectPaths) = try store.createProject(name: "Fresh Clip Test")
+        try git.commit(paths: projectPaths, actor: "user", reason: "Init project")
+
+        // Capture a clip and IMMEDIATELY file it without committing the inbox file first (Finding #1).
+        let (clip, _) = try store.addTextClip(project: "fresh-clip-test", text: "Brand new clip text")
+        try expect(clip.id.count == 8, "expected 8-char clip ID")
+        let touched = try store.fileClip(project: "fresh-clip-test", clipID: clip.id, intoSection: "overview", position: "top")
+        let hash = try git.commit(paths: touched, actor: "user", reason: "Capture and file straight to Overview")
+        try expect(!hash.isEmpty)
+
+        let overview = try store.readSection(project: "fresh-clip-test", section: "overview")
+        try expect(overview.content.contains("Brand new clip text"))
+        try expect(try store.listArchive(project: "fresh-clip-test").map(\.id) == [clip.id])
+    }
+
+    static func testMultiOpDependentAndConflictingProposals() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let git = GitRepository(rootURL: tempDir)
+        let applier = ProposalApplier(store: store, git: git)
+        let (_, _, projectPaths) = try store.createProject(name: "MultiOp")
+        try git.commit(paths: projectPaths, actor: "user", reason: "Init")
+        let (clip, _) = try store.addTextClip(project: "multiop", text: "Runbook step 1")
+
+        // 1. Dependent multi-op: create_section -> update_section -> file_clip into the newly created section!
+        let dependent = ProposalRequest(
+            id: "p_depend01",
+            project: "multiop",
+            agent: "claude-code",
+            reason: "Create Runbooks, populate, and file clip",
+            ops: [
+                .createSection(title: "Runbooks", after: "overview"),
+                .updateSection(section: "runbooks", baseVersion: "", content: "# Runbooks\n\nIntro.\n", edits: nil),
+                .fileClip(clipID: clip.id, section: "runbooks", position: "bottom")
+            ]
+        )
+        let depRes = applier.apply(dependent)
+        try expect(depRes.status == .applied, "expected dependent multi-op to apply, got \(depRes)")
+        let runbooks = try store.readSection(project: "multiop", section: "runbooks")
+        try expect(runbooks.content.contains("Intro.") && runbooks.content.contains("Runbook step 1"))
+
+        // 2. Conflicting multi-op: two update_section ops with the same base_version must fail atomically (no partial write).
+        let beforeContent = runbooks.content
+        let conflicting = ProposalRequest(
+            id: "p_confl01",
+            project: "multiop",
+            agent: "claude-code",
+            reason: "Conflicting updates",
+            ops: [
+                .updateSection(section: "runbooks", baseVersion: runbooks.baseVersion, content: "First change\n", edits: nil),
+                .updateSection(section: "runbooks", baseVersion: runbooks.baseVersion, content: "Second conflicting change\n", edits: nil)
+            ]
+        )
+        let confRes = applier.apply(conflicting)
+        try expect(confRes.status == .stale, "expected conflicting proposal to be stale, got \(confRes)")
+        try expect(try store.readSection(project: "multiop", section: "runbooks").content == beforeContent)
+    }
+
+    static func testProposalPolicyEngineTrustAndBatchedBurst() throws {
+        var engine = ProposalPolicyEngine(clipBurstLimit: 20, trustDuration: 3600)
+        let policies = ProjectPolicies()
+        let now = Date()
+
+        // 1. Batched 25 add_clip ops in a single proposal must NOT bypass the 20-clip burst cap (Finding #8).
+        let burstOps = (0..<25).map { ProposalOperation.addClip(text: "clip \($0)", source: nil, note: nil) }
+        let burstReq = ProposalRequest(id: "p_burst001", project: "proj-a", agent: "agent1", reason: "Burst", ops: burstOps)
+        try expect(engine.evaluate(request: burstReq, policies: policies, now: now) == .requireReview(.ask))
+
+        // 2. Project-scoped trust windows (Finding #7).
+        let editA = ProposalRequest(
+            id: "p_edita001", project: "proj-a", agent: "agent1", reason: "Edit A",
+            ops: [.updateSection(section: "overview", baseVersion: "1", content: "x", edits: nil)]
+        )
+        let editB = ProposalRequest(
+            id: "p_editb001", project: "proj-b", agent: "agent1", reason: "Edit B",
+            ops: [.updateSection(section: "overview", baseVersion: "1", content: "x", edits: nil)]
+        )
+        let editDecisions = ProposalRequest(
+            id: "p_dec00001", project: "proj-a", agent: "agent1", reason: "Edit Decisions",
+            ops: [.updateSection(section: "decisions", baseVersion: "1", content: "x", edits: nil)]
+        )
+
+        engine.grantTrust(for: editA, policy: .ask, now: now)
+        try expect(engine.evaluate(request: editA, policies: policies, now: now) == .autoApply)
+        try expect(engine.evaluate(request: editB, policies: policies, now: now) == .requireReview(.ask))
+        try expect(engine.evaluate(request: editDecisions, policies: policies, now: now) == .requireReview(.alwaysAsk))
+    }
+
+    static func testSecurityResilienceAndPolish() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        _ = try store.createProject(name: "Safe Proj")
+
+        // 1. Path traversal rejected (Finding #11)
+        var rejectedTraversal = false
+        do { _ = try store.loadProjectConfig(slug: "../escape") } catch BinderError.invalidIdentifier { rejectedTraversal = true }
+        try expect(rejectedTraversal, "expected path traversal to throw invalidIdentifier")
+
+        // 2. Malformed clip skipped without breaking listInbox (Finding #15)
+        let badClipURL = store.inboxURL(for: "safe-proj").appendingPathComponent("2026-12-13-bad00001.md")
+        try "NOT VALID FRONTMATTER".write(to: badClipURL, atomically: true, encoding: .utf8)
+        let (goodClip, _) = try store.addTextClip(project: "safe-proj", text: "Valid clip")
+        try expect(try store.listInbox(project: "safe-proj").map(\.id) == [goodClip.id])
+
+        // 3. Ambiguous edit rejected (Low polish)
+        var rejectedAmbiguous = false
+        do {
+            _ = try SectionOperations.applyEdits([SectionEdit(find: "dup", replace: "x")], to: "dup and dup", sectionSlug: "overview")
+        } catch BinderError.editTargetAmbiguous { rejectedAmbiguous = true }
+        try expect(rejectedAmbiguous, "expected ambiguous edit rejection")
+
+        // 4. CommonMark <...> wrapping for filenames with spaces
+        let spaceClip = Clip(id: "sp123456", sourceTitle: "Shot.png", kind: .file, file: "files/sp123456-Screen Shot 1.png", body: "")
+        let appended = SectionOperations.appendClip(spaceClip, to: "# Overview")
+        try expect(appended.contains("![Shot.png](<../files/sp123456-Screen Shot 1.png>)"))
+
+        // 5. Idempotent AppLock.release() (Finding #18)
+        let lock = try AppLock.acquire(at: store.appLockURL)
+        lock.release()
+        lock.release() // must not crash or double-close
+
+        // 6. SQLite token_cache & incremental reindexProject + 30-day proposal pruning
+        let idx = SQLiteSearchIndex(dbURL: store.indexSQLiteURL)
+        try idx.reindexProject("safe-proj", from: store)
+        try idx.storeTokenCount(contentHash: "abc123", model: "claude-sonnet-4-5", tokens: 42)
+        try expect(idx.cachedTokenCount(contentHash: "abc123", model: "claude-sonnet-4-5") == 42)
+
+        let queue = ProposalQueue(proposalsURL: store.proposalsURL)
+        let oldReq = ProposalRequest(
+            id: "p_prune001", project: "safe-proj", agent: "a", reason: "old",
+            ops: [.addClip(text: "x", source: nil, note: nil)],
+            created: Date().addingTimeInterval(-(35 * 24 * 60 * 60))
+        )
+        try queue.submit(oldReq)
+        try queue.writeResult(ProposalResult(id: oldReq.id, status: .applied))
+        try expect(queue.pruneOldProposals(olderThanDays: 30) == 1)
     }
 }

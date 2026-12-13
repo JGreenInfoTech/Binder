@@ -10,8 +10,9 @@ struct PendingProposalItem: Identifiable, Sendable, Equatable {
     let preview: ProposalPreview
 }
 
-/// Watches `.binder/proposals/` for incoming agent proposal requests, enforces project policies
-/// (auto-apply, burst limits, 1-hour trust windows, stale/expiry checks), and queues items needing review.
+/// Watches `.binder/proposals/` for incoming agent proposal requests, delegates policy & trust
+/// decisions to `BinderCore.ProposalPolicyEngine`, runs proposal application off the main thread,
+/// and prunes decided proposals older than 30 days.
 @MainActor
 @Observable
 final class ProposalWatcher {
@@ -25,18 +26,15 @@ final class ProposalWatcher {
     var onStoreMutated: (() -> Void)?
     var onPendingCountChanged: ((Int) -> Void)?
     var onNewReviewItemArrived: (() -> Void)?
+    var onError: ((String) -> Void)?
 
+    private var policyEngine = ProposalPolicyEngine()
     private var isQuietMode: () -> Bool
     private var dirFD: Int32 = -1
     private var dispatchSource: DispatchSourceFileSystemObject?
     private var pollTask: Task<Void, Never>?
-
-    /// Auto-applied `add_clip` timestamps per agent (last 60 minutes) for burst-cap enforcement.
-    private var recentAutoClipTimestamps: [String: [Date]] = [:]
-    /// 1-hour trust windows keyed by `"\(agent)::\(opName)"` (only for `.ask` policies, never `.alwaysAsk`).
-    private var trustWindows: [String: Date] = [:]
-    /// IDs currently queued in `pendingItems` so we don't re-process them on every scan.
     private var queuedIDs: Set<String> = []
+    private var processingIDs: Set<String> = []
 
     init(store: BinderStore, git: GitRepository, isQuietMode: @escaping () -> Bool) {
         self.store = store
@@ -47,13 +45,19 @@ final class ProposalWatcher {
 
     func start() {
         try? store.initializeIfNeeded()
+        // Prune decided proposals older than 30 days on a background thread.
+        let q = queue
+        Task.detached(priority: .utility) {
+            _ = q.pruneOldProposals(olderThanDays: 30)
+        }
+
         startDirectoryWatcher()
         scanNow()
 
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled else { break }
                 self?.scanNow()
             }
@@ -76,19 +80,18 @@ final class ProposalWatcher {
         var sawNewReviewItem = false
 
         for req in pendingRequests {
-            guard !queuedIDs.contains(req.id) else { continue }
+            guard !queuedIDs.contains(req.id), !processingIDs.contains(req.id) else { continue }
             if processIncoming(req) {
                 sawNewReviewItem = true
             }
         }
 
-        // Remove any queued items that were already decided on disk.
         let pendingIDSet = Set(pendingRequests.map(\.id))
         let beforeCount = pendingItems.count
         pendingItems.removeAll { !pendingIDSet.contains($0.id) }
         queuedIDs = Set(pendingItems.map(\.id))
 
-        refreshAllRecords()
+        refreshAllRecordsAsync()
 
         if pendingItems.count != beforeCount || sawNewReviewItem {
             onPendingCountChanged?(pendingItems.count)
@@ -98,8 +101,14 @@ final class ProposalWatcher {
         }
     }
 
-    func refreshAllRecords() {
-        allRecords = (try? queue.listAllRecords(limit: 100)) ?? []
+    func refreshAllRecordsAsync() {
+        let q = queue
+        Task.detached(priority: .utility) { [weak self] in
+            let records = (try? q.listAllRecords(limit: 100)) ?? []
+            await MainActor.run {
+                self?.allRecords = records
+            }
+        }
     }
 
     // MARK: - Review Decisions
@@ -113,33 +122,78 @@ final class ProposalWatcher {
         guard let idx = pendingItems.firstIndex(where: { $0.id == id }) else { return }
         let item = pendingItems[idx]
 
-        if trustForOneHour && item.policy == .ask {
-            let expiry = Date().addingTimeInterval(3600)
-            for op in item.request.ops {
-                trustWindows[trustKey(agent: item.request.agent, opName: op.opName)] = expiry
-            }
+        if trustForOneHour {
+            policyEngine.grantTrust(for: item.request, policy: item.policy)
         }
-
-        let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = applier.apply(
-            item.request,
-            overrideOps: overrideOps,
-            reviewerNote: (cleanNote?.isEmpty ?? true) ? nil : cleanNote
-        )
-        try? queue.writeResult(result)
 
         pendingItems.remove(at: idx)
         queuedIDs.remove(id)
-        refreshAllRecords()
+        processingIDs.insert(id)
         onPendingCountChanged?(pendingItems.count)
-        onStoreMutated?()
+
+        let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalNote = (cleanNote?.isEmpty ?? true) ? nil : cleanNote
+        let applierRef = applier
+        let queueRef = queue
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = applierRef.apply(item.request, overrideOps: overrideOps, reviewerNote: finalNote)
+            try? queueRef.writeResult(result)
+            await MainActor.run {
+                guard let self else { return }
+                self.processingIDs.remove(id)
+                if result.status == .applied {
+                    self.policyEngine.recordApplied(item.request)
+                    self.onStoreMutated?()
+                } else if let err = result.error {
+                    self.onError?("Proposal \(id) \(result.status.rawValue): \(err)")
+                }
+                self.refreshAllRecordsAsync()
+            }
+        }
     }
 
-    /// Batch-approves all queued `.ask` proposals (never batches `.alwaysAsk`).
+    /// Batch-approves all queued `.ask` proposals sequentially (never batches `.alwaysAsk`).
     func approveAllAsk(note: String? = nil) {
-        let askIDs = pendingItems.filter { $0.policy == .ask }.map(\.id)
-        for id in askIDs {
-            approve(id: id, overrideOps: nil, note: note, trustForOneHour: false)
+        let askItems = pendingItems.filter { $0.policy == .ask }
+        guard !askItems.isEmpty else { return }
+        let askIDs = Set(askItems.map(\.id))
+        pendingItems.removeAll { askIDs.contains($0.id) }
+        queuedIDs.subtract(askIDs)
+        processingIDs.formUnion(askIDs)
+        onPendingCountChanged?(pendingItems.count)
+
+        let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalNote = (cleanNote?.isEmpty ?? true) ? nil : cleanNote
+        let applierRef = applier
+        let queueRef = queue
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var appliedReqs: [ProposalRequest] = []
+            var firstErr: String?
+            for item in askItems {
+                let result = applierRef.apply(item.request, reviewerNote: finalNote)
+                try? queueRef.writeResult(result)
+                if result.status == .applied {
+                    appliedReqs.append(item.request)
+                } else if firstErr == nil, let err = result.error {
+                    firstErr = "Proposal \(item.id) \(result.status.rawValue): \(err)"
+                }
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.processingIDs.subtract(askIDs)
+                for req in appliedReqs {
+                    self.policyEngine.recordApplied(req)
+                }
+                if !appliedReqs.isEmpty {
+                    self.onStoreMutated?()
+                }
+                if let firstErr {
+                    self.onError?(firstErr)
+                }
+                self.refreshAllRecordsAsync()
+            }
         }
     }
 
@@ -154,12 +208,10 @@ final class ProposalWatcher {
 
         pendingItems.removeAll { $0.id == id }
         queuedIDs.remove(id)
-        refreshAllRecords()
+        refreshAllRecordsAsync()
         onPendingCountChanged?(pendingItems.count)
     }
 
-    /// Writes a `.deferred` result immediately so `binder-mcp` unblocks,
-    /// while leaving the proposal available in the Proposals tab to review later.
     func deferProposal(id: String) {
         let result = ProposalResult(
             id: id,
@@ -170,30 +222,52 @@ final class ProposalWatcher {
 
         pendingItems.removeAll { $0.id == id }
         queuedIDs.remove(id)
-        refreshAllRecords()
+        refreshAllRecordsAsync()
         onPendingCountChanged?(pendingItems.count)
     }
 
-    /// Re-queues a previously deferred proposal for review in the floating Review Panel.
+    /// Reopens a deferred proposal by deleting its `.deferred` result file first so `scanNow()`
+    /// treats it as pending again instead of pruning it on the next tick.
     func reopenForReview(record: ProposalRecord) {
         guard !queuedIDs.contains(record.id) else {
             onNewReviewItemArrived?()
             return
         }
-        guard let config = try? store.loadProjectConfig(slug: record.request.project),
-              let preview = try? applier.preview(record.request) else {
+        if record.status == .deferred {
+            try? queue.deleteResult(id: record.id)
+        }
+        guard let config = try? store.loadProjectConfig(slug: record.request.project) else {
+            onError?("Project '\(record.request.project)' not found.")
+            return
+        }
+        let preview: ProposalPreview
+        do {
+            preview = try applier.preview(record.request)
+        } catch {
+            onError?("Could not reopen proposal: \(error.localizedDescription)")
+            return
+        }
+        if preview.isStale {
+            try? queue.writeResult(ProposalResult(
+                id: record.id,
+                status: .stale,
+                note: preview.staleReason,
+                error: preview.staleReason
+            ))
+            refreshAllRecordsAsync()
+            onError?(preview.staleReason ?? "Proposal is now stale.")
             return
         }
         let policy = PolicyEvaluator.effectivePolicy(for: record.request, policies: config.policies)
         pendingItems.insert(PendingProposalItem(request: record.request, policy: policy, preview: preview), at: 0)
         queuedIDs.insert(record.id)
+        refreshAllRecordsAsync()
         onPendingCountChanged?(pendingItems.count)
         onNewReviewItemArrived?()
     }
 
     // MARK: - Policy Processing
 
-    /// Returns `true` if the proposal was added to `pendingItems` for user review.
     private func processIncoming(_ req: ProposalRequest) -> Bool {
         let now = Date()
 
@@ -244,59 +318,34 @@ final class ProposalWatcher {
             return false
         }
 
-        let recentAutoCount = countRecentAutoClips(for: req.agent, now: now)
-        let effective = PolicyEvaluator.effectivePolicy(
-            for: req,
-            policies: config.policies,
-            recentAutoAppliedClips: recentAutoCount
-        )
-
-        let autoApplyViaTrust = (effective == .ask) && isTrustedForAllOps(req, now: now)
-
-        if effective == .apply || autoApplyViaTrust {
-            let result = applier.apply(req, now: now)
-            try? queue.writeResult(result)
-            if result.status == .applied {
-                recordAutoClipsIfNeeded(req, now: now)
-                onStoreMutated?()
+        let decision = policyEngine.evaluate(request: req, policies: config.policies, now: now)
+        switch decision {
+        case .autoApply:
+            processingIDs.insert(req.id)
+            let applierRef = applier
+            let queueRef = queue
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let result = applierRef.apply(req, now: now)
+                try? queueRef.writeResult(result)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.processingIDs.remove(req.id)
+                    if result.status == .applied {
+                        self.policyEngine.recordApplied(req, now: now)
+                        self.onStoreMutated?()
+                    } else if let err = result.error {
+                        self.onError?("Auto-apply failed for \(req.id): \(err)")
+                    }
+                    self.refreshAllRecordsAsync()
+                }
             }
             return false
+
+        case .requireReview(let level):
+            pendingItems.append(PendingProposalItem(request: req, policy: level, preview: preview))
+            queuedIDs.insert(req.id)
+            return true
         }
-
-        // Needs user review.
-        pendingItems.append(PendingProposalItem(request: req, policy: effective, preview: preview))
-        queuedIDs.insert(req.id)
-        return true
-    }
-
-    private func trustKey(agent: String, opName: String) -> String {
-        "\(agent)::\(opName)"
-    }
-
-    private func isTrustedForAllOps(_ req: ProposalRequest, now: Date) -> Bool {
-        guard !req.ops.isEmpty else { return false }
-        return req.ops.allSatisfy { op in
-            if let expiry = trustWindows[trustKey(agent: req.agent, opName: op.opName)] {
-                return expiry > now
-            }
-            return false
-        }
-    }
-
-    private func countRecentAutoClips(for agent: String, now: Date) -> Int {
-        let cutoff = now.addingTimeInterval(-3600)
-        let kept = (recentAutoClipTimestamps[agent] ?? []).filter { $0 > cutoff }
-        recentAutoClipTimestamps[agent] = kept
-        return kept.count
-    }
-
-    private func recordAutoClipsIfNeeded(_ req: ProposalRequest, now: Date) {
-        let clipOps = req.ops.filter {
-            if case .addClip = $0 { return true }
-            return false
-        }.count
-        guard clipOps > 0 else { return }
-        recentAutoClipTimestamps[req.agent, default: []].append(contentsOf: Array(repeating: now, count: clipOps))
     }
 
     private func startDirectoryWatcher() {

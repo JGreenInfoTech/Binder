@@ -21,8 +21,8 @@ final class ReviewPanelController {
             return
         }
 
-        let width: CGFloat = 460
-        let height: CGFloat = 480
+        let width: CGFloat = 490
+        let height: CGFloat = 520
         let panel = FloatingCapturePanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height))
         panel.onEscape = { [weak self] in self?.close() }
 
@@ -63,6 +63,9 @@ struct ReviewPanelView: View {
     @State private var trustForOneHour: Bool = false
     @State private var isEditing: Bool = false
     @State private var editedText: String = ""
+    @State private var expandedOps: Set<Int> = []
+
+    private let collapsedLineLimit = 25
 
     private var currentItem: PendingProposalItem? {
         guard !watcher.pendingItems.isEmpty else { return nil }
@@ -93,7 +96,7 @@ struct ReviewPanelView: View {
                     if isEditing {
                         TextEditor(text: $editedText)
                             .font(BinderTheme.monoFont)
-                            .frame(minHeight: 160, maxHeight: 220)
+                            .frame(minHeight: 180, maxHeight: 260)
                             .padding(4)
                             .background(BinderTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
                     } else {
@@ -104,7 +107,7 @@ struct ReviewPanelView: View {
                     actionButtons(item)
                 }
                 .padding(BinderTheme.spacingLG)
-                .frame(width: 460)
+                .frame(width: 490)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusLG))
                 .overlay(
                     RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusLG)
@@ -190,6 +193,11 @@ struct ReviewPanelView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
                 ForEach(item.preview.operations) { op in
+                    let isExpanded = expandedOps.contains(op.id)
+                    let totalLines = op.diffLines.count
+                    let visibleLines = isExpanded ? op.diffLines : Array(op.diffLines.prefix(collapsedLineLimit))
+                    let hiddenCount = max(0, totalLines - visibleLines.count)
+
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(op.summary)
@@ -202,22 +210,33 @@ struct ReviewPanelView: View {
                             }
                         }
 
-                        if !op.diffLines.isEmpty {
+                        if !visibleLines.isEmpty {
                             VStack(alignment: .leading, spacing: 1) {
-                                ForEach(op.diffLines) { line in
-                                    Text((line.kind == .added ? "+ " : (line.kind == .removed ? "− " : "  ")) + line.text)
+                                ForEach(visibleLines) { line in
+                                    Text(diffPrefix(line.kind) + line.text)
                                         .font(BinderTheme.monoFont)
-                                        .foregroundStyle(line.kind == .added ? Color.green : (line.kind == .removed ? Color.red : BinderTheme.textPrimary))
+                                        .foregroundStyle(diffTextColor(line.kind))
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1)
-                                        .background(
-                                            line.kind == .added ? Color.green.opacity(0.10) :
-                                            (line.kind == .removed ? Color.red.opacity(0.10) : Color.clear)
-                                        )
+                                        .background(diffBackground(line.kind))
                                 }
                             }
                             .clipShape(RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
+
+                            if hiddenCount > 0 {
+                                Button("Show full diff (+\(hiddenCount) more lines)") {
+                                    expandedOps.insert(op.id)
+                                }
+                                .buttonStyle(.link)
+                                .font(BinderTheme.captionFont)
+                            } else if isExpanded && totalLines > collapsedLineLimit {
+                                Button("Collapse diff") {
+                                    expandedOps.remove(op.id)
+                                }
+                                .buttonStyle(.link)
+                                .font(BinderTheme.captionFont)
+                            }
                         }
                     }
                     .padding(BinderTheme.spacingSM)
@@ -225,7 +244,33 @@ struct ReviewPanelView: View {
                 }
             }
         }
-        .frame(minHeight: 140, maxHeight: 220)
+        .frame(minHeight: 160, maxHeight: 260)
+    }
+
+    private func diffPrefix(_ kind: DiffLine.Kind) -> String {
+        switch kind {
+        case .added: return "+ "
+        case .removed: return "− "
+        case .context: return "  "
+        case .separator: return "  "
+        }
+    }
+
+    private func diffTextColor(_ kind: DiffLine.Kind) -> Color {
+        switch kind {
+        case .added: return .green
+        case .removed: return .red
+        case .context: return BinderTheme.textSecondary
+        case .separator: return BinderTheme.textSecondary.opacity(0.6)
+        }
+    }
+
+    private func diffBackground(_ kind: DiffLine.Kind) -> Color {
+        switch kind {
+        case .added: return Color.green.opacity(0.10)
+        case .removed: return Color.red.opacity(0.10)
+        case .context, .separator: return .clear
+        }
     }
 
     private func noteAndTrustRow(_ item: PendingProposalItem) -> some View {
@@ -235,7 +280,8 @@ struct ReviewPanelView: View {
                 .font(BinderTheme.bodyFont)
 
             if item.policy == .ask {
-                Toggle("Trust \(item.request.agent) for this change for 1 hour", isOn: $trustForOneHour)
+                let opsLabel = Array(Set(item.request.ops.map(\.opName))).sorted().joined(separator: ", ")
+                Toggle("Trust \(item.request.agent) for \(opsLabel) in \(item.request.project) for 1 hour", isOn: $trustForOneHour)
                     .font(BinderTheme.captionFont)
                     .controlSize(.small)
             }
@@ -321,5 +367,6 @@ struct ReviewPanelView: View {
         trustForOneHour = false
         isEditing = false
         editedText = ""
+        expandedOps.removeAll()
     }
 }

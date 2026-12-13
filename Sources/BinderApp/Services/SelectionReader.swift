@@ -187,17 +187,22 @@ enum SelectionReader {
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
 
-        // Wait briefly for the frontmost app to populate the pasteboard.
+        // Wait up to ~360ms for slower apps (Electron, browsers) to populate the pasteboard.
         var copied: String?
-        for _ in 0..<8 {
+        var pasteboardChanged = false
+        for _ in 0..<24 {
             try? await Task.sleep(for: .milliseconds(15))
             if pb.changeCount != initialChangeCount {
+                pasteboardChanged = true
                 copied = pb.string(forType: .string)
                 break
             }
         }
 
-        restorePasteboard(pb, items: savedItems)
+        // Only restore the pasteboard if ⌘C actually changed it, so lazily provided types aren't dropped.
+        if pasteboardChanged {
+            restorePasteboard(pb, items: savedItems)
+        }
         return copied
     }
 

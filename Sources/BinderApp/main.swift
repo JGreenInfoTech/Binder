@@ -12,7 +12,24 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        appState = BinderAppState()
+        let store = BinderStore()
+        try? store.initializeIfNeeded()
+
+        // Enforce single running instance so a second Binder.app never runs a duplicate ProposalWatcher.
+        let lock: AppLock
+        do {
+            lock = try AppLock.acquire(at: store.appLockURL, quietMode: false)
+        } catch {
+            let probe = AppLock.inspect(at: store.appLockURL)
+            if let existingPID = probe.state?.pid,
+               let running = NSRunningApplication(processIdentifier: existingPID) {
+                running.activate()
+            }
+            NSApp.terminate(nil)
+            return
+        }
+
+        appState = BinderAppState(existingLock: lock)
         appState.applyDockVisibility()
         capturePanelController = CapturePanelController(appState: appState)
         reviewPanelController = ReviewPanelController(watcher: appState.proposalWatcher)
@@ -133,7 +150,7 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 390),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 500),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

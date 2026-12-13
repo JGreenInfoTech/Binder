@@ -9,13 +9,24 @@ struct MainWindowView: View {
     @State private var activeTab: WorkspaceTab = .inbox
     @State private var selectedSectionSlug: String?
     @State private var draftMarkdown: String = ""
+    @State private var lastLoadedContent: String = ""
     @State private var lastLoadedVersion: String?
+    @State private var hasExternalDiskConflict: Bool = false
+    @State private var pendingSectionSwitchSlug: String?
     @State private var showPreview: Bool = false
     @State private var showNewProjectSheet: Bool = false
+    @State private var showProjectSettingsSheet: Bool = false
     @State private var showNewSectionSheet: Bool = false
     @State private var sectionToRename: SectionContent?
     @State private var sectionToDelete: SectionContent?
+    @State private var projectToDelete: ProjectSummary?
+    @State private var commitToRevert: GitCommit?
+    @State private var commitToRevertFiles: [String] = []
     @State private var hoveredSectionSlug: String?
+
+    private var isDraftDirty: Bool {
+        draftMarkdown != lastLoadedContent
+    }
 
     private enum WorkspaceTab: String, CaseIterable, Identifiable {
         case inbox = "Inbox"
@@ -29,6 +40,9 @@ struct MainWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             topChromeBar
+            if let err = appState.lastError {
+                errorBanner(err)
+            }
             Divider()
             HStack(spacing: 0) {
                 if showSidebar {
@@ -43,6 +57,11 @@ struct MainWindowView: View {
         .frame(minWidth: BinderTheme.mainWindowMinWidth, minHeight: BinderTheme.mainWindowMinHeight)
         .sheet(isPresented: $showNewProjectSheet) {
             NewProjectSheet(appState: appState)
+        }
+        .sheet(isPresented: $showProjectSettingsSheet) {
+            if let slug = appState.selectedProjectSlug, let config = appState.selectedProjectConfig {
+                ProjectSettingsSheet(appState: appState, projectSlug: slug, config: config)
+            }
         }
         .sheet(isPresented: $showNewSectionSheet) {
             if let slug = appState.selectedProjectSlug {
@@ -74,6 +93,65 @@ struct MainWindowView: View {
         } message: { sec in
             Text("Remove \"\(sec.title)\" and its markdown file? You can still recover it from History.")
         }
+        .alert(
+            "Delete Project?",
+            isPresented: Binding(
+                get: { projectToDelete != nil },
+                set: { if !$0 { projectToDelete = nil } }
+            ),
+            presenting: projectToDelete
+        ) { project in
+            Button("Delete", role: .destructive) {
+                appState.deleteProject(slug: project.slug)
+                projectToDelete = nil
+            }
+            Button("Cancel", role: .cancel) {
+                projectToDelete = nil
+            }
+        } message: { project in
+            Text("Delete project \"\(project.name)\" and its folder from ~/Binder/? The removal is committed to git so it can still be recovered via git history.")
+        }
+        .alert(
+            "Revert Commit?",
+            isPresented: Binding(
+                get: { commitToRevert != nil },
+                set: { if !$0 { commitToRevert = nil } }
+            ),
+            presenting: commitToRevert
+        ) { commit in
+            Button("Revert", role: .destructive) {
+                appState.revertCommit(commit)
+                commitToRevert = nil
+            }
+            Button("Cancel", role: .cancel) {
+                commitToRevert = nil
+            }
+        } message: { commit in
+            let fileSummary = commitToRevertFiles.isEmpty
+                ? "This adds a new commit undoing \(commit.shortHash)."
+                : "Files touched:\n\(commitToRevertFiles.prefix(8).joined(separator: "\n"))"
+            Text("\(commit.subject)\n\n\(fileSummary)")
+        }
+        .alert(
+            "Unsaved Changes",
+            isPresented: Binding(
+                get: { pendingSectionSwitchSlug != nil },
+                set: { if !$0 { pendingSectionSwitchSlug = nil } }
+            )
+        ) {
+            Button("Discard Changes", role: .destructive) {
+                if let next = pendingSectionSwitchSlug {
+                    selectedSectionSlug = next
+                    syncSelectedSection(force: true)
+                }
+                pendingSectionSwitchSlug = nil
+            }
+            Button("Keep Editing", role: .cancel) {
+                pendingSectionSwitchSlug = nil
+            }
+        } message: {
+            Text("You have unsaved edits in this section. Discard them and switch sections?")
+        }
         .onAppear {
             appState.refreshAll()
             syncSelectedSection(force: true)
@@ -84,6 +162,26 @@ struct MainWindowView: View {
         .onChange(of: appState.sections) { _, _ in
             syncSelectedSection(force: false)
         }
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: BinderTheme.spacingSM) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(BinderTheme.warningText)
+            Text(message)
+                .font(BinderTheme.captionFont)
+                .foregroundStyle(BinderTheme.textPrimary)
+                .lineLimit(2)
+            Spacer()
+            Button("Dismiss") {
+                appState.clearError()
+            }
+            .buttonStyle(.borderless)
+            .font(BinderTheme.captionFont.weight(.semibold))
+        }
+        .padding(.horizontal, BinderTheme.spacingMD)
+        .padding(.vertical, 6)
+        .background(BinderTheme.warningBackground)
     }
 
     /// Fixed top bar so the sidebar toggle button stays pinned in the top-left and never jumps.
@@ -114,6 +212,16 @@ struct MainWindowView: View {
             if let config = appState.selectedProjectConfig {
                 Text(config.name)
                     .font(BinderTheme.titleFont)
+                Button {
+                    showProjectSettingsSheet = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(BinderTheme.captionFont)
+                        .foregroundStyle(BinderTheme.textSecondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Project Settings")
+
                 if !config.description.isEmpty {
                     Text("· \(config.description)")
                         .font(BinderTheme.captionFont)
@@ -165,6 +273,16 @@ struct MainWindowView: View {
                         }
                     }
                     .tag(project.slug)
+                    .contextMenu {
+                        Button("Project Settings…") {
+                            appState.selectProject(project.slug)
+                            showProjectSettingsSheet = true
+                        }
+                        Divider()
+                        Button("Delete Project…", role: .destructive) {
+                            projectToDelete = project
+                        }
+                    }
                 }
             }
         }
@@ -330,7 +448,18 @@ struct MainWindowView: View {
 
                 Divider()
 
-                List(appState.sections, id: \.slug, selection: $selectedSectionSlug) { section in
+                List(appState.sections, id: \.slug, selection: Binding(
+                    get: { selectedSectionSlug },
+                    set: { nextSlug in
+                        guard nextSlug != selectedSectionSlug else { return }
+                        if isDraftDirty {
+                            pendingSectionSwitchSlug = nextSlug
+                        } else {
+                            selectedSectionSlug = nextSlug
+                            syncSelectedSection(force: true)
+                        }
+                    }
+                )) { section in
                     HStack {
                         Text(section.title)
                             .font(BinderTheme.bodyFont)
@@ -367,18 +496,46 @@ struct MainWindowView: View {
                 }
             }
             .frame(minWidth: 190, maxWidth: 250)
-            .onChange(of: selectedSectionSlug) { _, _ in
-                syncSelectedSection(force: true)
-            }
 
             if let section = appState.sections.first(where: { $0.slug == selectedSectionSlug }) {
                 VStack(spacing: 0) {
+                    if hasExternalDiskConflict {
+                        HStack(spacing: BinderTheme.spacingSM) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .foregroundStyle(BinderTheme.warningText)
+                            Text("This section changed on disk while you had unsaved edits.")
+                                .font(BinderTheme.captionFont)
+                            Spacer()
+                            Button("Reload from Disk") {
+                                draftMarkdown = section.content
+                                lastLoadedContent = section.content
+                                lastLoadedVersion = section.baseVersion
+                                hasExternalDiskConflict = false
+                            }
+                            .controlSize(.small)
+                            Button("Keep Mine") {
+                                lastLoadedVersion = section.baseVersion
+                                hasExternalDiskConflict = false
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, BinderTheme.spacingMD)
+                        .padding(.vertical, 6)
+                        .background(BinderTheme.warningBackground)
+                        Divider()
+                    }
+
                     HStack {
                         Text(section.title)
                             .font(BinderTheme.titleFont)
                         Text("· ~\(appState.store.estimator.estimate(draftMarkdown)) tok")
                             .font(BinderTheme.badgeFont)
                             .foregroundStyle(BinderTheme.textSecondary)
+                        if isDraftDirty {
+                            Text("· Unsaved")
+                                .font(BinderTheme.captionFont)
+                                .foregroundStyle(BinderTheme.warningText)
+                        }
                         Spacer()
                         Toggle("Preview", isOn: $showPreview)
                             .toggleStyle(.switch)
@@ -387,13 +544,15 @@ struct MainWindowView: View {
                             appState.saveSection(
                                 project: projectSlug,
                                 section: section.slug,
-                                baseVersion: section.baseVersion,
+                                baseVersion: lastLoadedVersion ?? section.baseVersion,
                                 content: draftMarkdown
                             )
+                            lastLoadedContent = draftMarkdown
+                            hasExternalDiskConflict = false
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(draftMarkdown == section.content)
+                        .disabled(!isDraftDirty)
                     }
                     .padding(BinderTheme.spacingMD)
 
@@ -430,7 +589,7 @@ struct MainWindowView: View {
                         ForEach(appState.projectFiles, id: \.path) { url in
                             VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
                                 Group {
-                                    if let img = NSImage(contentsOf: url), isImageFile(url) {
+                                    if isImageFile(url), let img = ImageThumbnailCache.shared.image(for: url) {
                                         Image(nsImage: img)
                                             .resizable()
                                             .aspectRatio(contentMode: .fit)
@@ -568,7 +727,8 @@ struct MainWindowView: View {
                         }
                         Spacer()
                         Button("Revert") {
-                            appState.revertCommit(commit)
+                            commitToRevertFiles = appState.git.touchedFiles(forCommit: commit.hash)
+                            commitToRevert = commit
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -583,16 +743,29 @@ struct MainWindowView: View {
         guard !appState.sections.isEmpty else {
             selectedSectionSlug = nil
             draftMarkdown = ""
+            lastLoadedContent = ""
             lastLoadedVersion = nil
+            hasExternalDiskConflict = false
             return
         }
         if selectedSectionSlug == nil || !appState.sections.contains(where: { $0.slug == selectedSectionSlug }) {
             selectedSectionSlug = appState.sections.first?.slug
         }
         guard let current = appState.sections.first(where: { $0.slug == selectedSectionSlug }) else { return }
-        if force || lastLoadedVersion != current.baseVersion {
+        if force {
             draftMarkdown = current.content
+            lastLoadedContent = current.content
             lastLoadedVersion = current.baseVersion
+            hasExternalDiskConflict = false
+        } else if lastLoadedVersion != current.baseVersion {
+            if !isDraftDirty {
+                draftMarkdown = current.content
+                lastLoadedContent = current.content
+                lastLoadedVersion = current.baseVersion
+                hasExternalDiskConflict = false
+            } else {
+                hasExternalDiskConflict = true
+            }
         }
     }
 
@@ -605,7 +778,7 @@ struct MainWindowView: View {
             ? URL(fileURLWithPath: relativeOrAbsPath)
             : appState.store.projectURL(for: projectSlug).appendingPathComponent(relativeOrAbsPath)
         guard isImageFile(url) else { return nil }
-        return NSImage(contentsOf: url)
+        return ImageThumbnailCache.shared.image(for: url)
     }
 
     private func fileSizeString(_ url: URL) -> String {
@@ -732,7 +905,7 @@ private struct SectionMarkdownPreview: View {
                             .textSelection(.enabled)
                     case .image(_, let alt, let url):
                         VStack(alignment: .leading, spacing: 4) {
-                            if let img = NSImage(contentsOf: url) {
+                            if let img = ImageThumbnailCache.shared.image(for: url) {
                                 Image(nsImage: img)
                                     .resizable()
                                     .aspectRatio(contentMode: .fit)
@@ -781,7 +954,11 @@ private struct SectionMarkdownPreview: View {
         let labelStart = line.index(line.startIndex, offsetBy: prefix.count)
         let label = String(line[labelStart..<mid.lowerBound])
         let targetEnd = line.index(before: line.endIndex)
-        let target = String(line[mid.upperBound..<targetEnd])
+        var target = String(line[mid.upperBound..<targetEnd])
+        // Support CommonMark angle-bracket destinations for paths with spaces: `(<../files/my shot.png>)`
+        if target.hasPrefix("<") && target.hasSuffix(">") {
+            target = String(target.dropFirst().dropLast())
+        }
         guard target.contains("files/") || target.hasPrefix("/") else { return nil }
         return (isImage, label, target)
     }

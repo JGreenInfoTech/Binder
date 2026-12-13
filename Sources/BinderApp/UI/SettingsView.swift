@@ -1,4 +1,5 @@
 import AppKit
+import BinderCore
 import SwiftUI
 
 struct SettingsView: View {
@@ -7,6 +8,9 @@ struct SettingsView: View {
     @State private var captureCombo: HotKeyCombo
     @State private var openBinderCombo: HotKeyCombo
     @State private var cliInstallStatus: String?
+    @State private var apiKeyInput: String = ""
+    @State private var hasStoredAPIKey: Bool = false
+    @State private var apiKeyStatus: String?
 
     init(appState: BinderAppState) {
         self.appState = appState
@@ -68,6 +72,48 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Token Counting (Optional)") {
+                Toggle("Precise counting via Anthropic API", isOn: Binding(
+                    get: { appState.preciseTokenCountingEnabled },
+                    set: { appState.preciseTokenCountingEnabled = $0 }
+                ))
+
+                TextField("Model ID", text: Binding(
+                    get: { appState.preciseTokenModel },
+                    set: { appState.preciseTokenModel = $0 }
+                ))
+                .font(BinderTheme.monoFont)
+
+                HStack {
+                    SecureField(hasStoredAPIKey ? "API key stored in Keychain (enter to replace)" : "Anthropic API key…", text: $apiKeyInput)
+                    Button("Save") {
+                        do {
+                            try KeychainHelper.saveAnthropicAPIKey(apiKeyInput)
+                            hasStoredAPIKey = KeychainHelper.loadAnthropicAPIKey() != nil
+                            apiKeyInput = ""
+                            apiKeyStatus = "Saved to macOS Keychain."
+                        } catch {
+                            apiKeyStatus = error.localizedDescription
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if hasStoredAPIKey {
+                        Button("Clear") {
+                            KeychainHelper.deleteAnthropicAPIKey()
+                            hasStoredAPIKey = false
+                            apiKeyStatus = "Removed from Keychain."
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Text(apiKeyStatus ?? "Off by default. When enabled, clip text is sent to Anthropic's free count_tokens endpoint and cached in index.sqlite. Can be disabled per project.")
+                    .font(BinderTheme.captionFont)
+                    .foregroundStyle(BinderTheme.textSecondary)
+            }
+
             Section("Storage & Agents") {
                 HStack {
                     Text("Binder Root")
@@ -100,9 +146,10 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 390)
+        .frame(width: 500, height: 500)
         .onAppear {
             axTrusted = AccessibilityHelper.isTrusted
+            hasStoredAPIKey = KeychainHelper.loadAnthropicAPIKey() != nil
         }
     }
 
@@ -118,9 +165,8 @@ struct SettingsView: View {
         let dest = binDir.appendingPathComponent("binder-mcp")
         do {
             try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
+            // Always attempt removal first so broken symlinks (where fileExists returns false) are replaced cleanly.
+            try? FileManager.default.removeItem(at: dest)
             try FileManager.default.createSymbolicLink(at: dest, withDestinationURL: helperURL)
             cliInstallStatus = "Linked to ~/.local/bin/binder-mcp"
         } catch {
