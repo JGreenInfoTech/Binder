@@ -1,0 +1,111 @@
+import CryptoKit
+import Foundation
+
+public enum BinderUtilities {
+    private static let idAlphabet = Array("0123456789abcdefghjkmnpqrstvwxyz")
+
+    /// Generates a short lowercase alphanumeric identifier (default 4 chars, e.g. `k3f9`).
+    public static func generateShortID(length: Int = 4, prefix: String = "") -> String {
+        var chars = String()
+        chars.reserveCapacity(prefix.count + length)
+        chars.append(prefix)
+        for _ in 0..<length {
+            let idx = Int.random(in: 0..<idAlphabet.count)
+            chars.append(idAlphabet[idx])
+        }
+        return chars
+    }
+
+    /// Computes a short deterministic hex version hash (8 chars of SHA-256) for optimistic concurrency.
+    public static func versionHash(for text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Computes a full SHA-256 hex digest (used for token-cache keys).
+    public static func contentHash(for data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Converts a human title into a filesystem-safe lowercase slug.
+    public static func slugify(_ input: String) -> String {
+        let lowered = input.lowercased()
+        var result = ""
+        var lastWasDash = false
+        for scalar in lowered.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                result.unicodeScalars.append(scalar)
+                lastWasDash = false
+            } else if !lastWasDash && !result.isEmpty {
+                result.append("-")
+                lastWasDash = true
+            }
+        }
+        while result.hasSuffix("-") {
+            result.removeLast()
+        }
+        return result.isEmpty ? "untitled" : result
+    }
+
+    /// Formats a Date as UTC ISO-8601 (`2026-12-13T22:32:08Z`).
+    public static func formatISO8601(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date)
+    }
+
+    /// Parses an ISO-8601 timestamp (with or without fractional seconds).
+    public static func parseISO8601(_ string: String) -> Date? {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: string) {
+            return d
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: string)
+    }
+
+    /// Formats a Date as `YYYY-MM-DD` in UTC for clip filenames.
+    public static func formatDatePrefix(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    /// Writes data atomically using a sibling temporary file + POSIX rename,
+    /// ensuring watchers never observe partially written files.
+    public static func writeAtomically(_ data: Data, to destination: URL) throws {
+        let fm = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        let tempName = ".tmp-\(UUID().uuidString)-\(destination.lastPathComponent)"
+        let tempURL = parent.appendingPathComponent(tempName)
+
+        do {
+            try data.write(to: tempURL, options: [])
+            if rename(tempURL.path, destination.path) != 0 {
+                let err = errno
+                try? fm.removeItem(at: tempURL)
+                throw BinderError.ioFailed("rename failed for \(destination.lastPathComponent): \(String(cString: strerror(err)))")
+            }
+        } catch let error as BinderError {
+            throw error
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw BinderError.ioFailed("Failed to write \(destination.lastPathComponent): \(error.localizedDescription)")
+        }
+    }
+
+    /// Expands a leading `~` to the current user's home directory and standardizes the path.
+    public static func expandPath(_ path: String) -> URL {
+        let expanded = (path as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded).standardizedFileURL
+    }
+}

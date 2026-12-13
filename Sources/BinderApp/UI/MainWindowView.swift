@@ -1,0 +1,684 @@
+import AppKit
+import BinderCore
+import SwiftUI
+
+struct MainWindowView: View {
+    let appState: BinderAppState
+
+    @State private var showSidebar: Bool = true
+    @State private var activeTab: WorkspaceTab = .inbox
+    @State private var selectedSectionSlug: String?
+    @State private var draftMarkdown: String = ""
+    @State private var lastLoadedVersion: String?
+    @State private var showPreview: Bool = false
+    @State private var showNewProjectSheet: Bool = false
+    @State private var hoveredSectionSlug: String?
+
+    private enum WorkspaceTab: String, CaseIterable, Identifiable {
+        case inbox = "Inbox"
+        case sections = "Sections"
+        case files = "Files"
+        case history = "History"
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topChromeBar
+            Divider()
+            HStack(spacing: 0) {
+                if showSidebar {
+                    sidebar
+                        .frame(width: 220)
+                    Divider()
+                }
+                detailArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(minWidth: BinderTheme.mainWindowMinWidth, minHeight: BinderTheme.mainWindowMinHeight)
+        .sheet(isPresented: $showNewProjectSheet) {
+            NewProjectSheet(appState: appState)
+        }
+        .onAppear {
+            appState.refreshAll()
+            syncSelectedSection(force: true)
+        }
+        .onChange(of: appState.selectedProjectSlug) { _, _ in
+            syncSelectedSection(force: true)
+        }
+        .onChange(of: appState.sections) { _, _ in
+            syncSelectedSection(force: false)
+        }
+    }
+
+    /// Fixed top bar so the sidebar toggle button stays pinned in the top-left and never jumps.
+    private var topChromeBar: some View {
+        HStack(spacing: BinderTheme.spacingSM) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showSidebar.toggle()
+                }
+            } label: {
+                Image(systemName: "sidebar.left")
+            }
+            .buttonStyle(.borderless)
+            .help("Toggle Sidebar")
+
+            Button {
+                showNewProjectSheet = true
+            } label: {
+                Image(systemName: "plus")
+            }
+            .buttonStyle(.borderless)
+            .help("New Project")
+
+            Divider()
+                .frame(height: 16)
+                .padding(.horizontal, 4)
+
+            if let config = appState.selectedProjectConfig {
+                Text(config.name)
+                    .font(BinderTheme.titleFont)
+                if !config.description.isEmpty {
+                    Text("· \(config.description)")
+                        .font(BinderTheme.captionFont)
+                        .foregroundStyle(BinderTheme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer()
+
+            if appState.selectedProjectSlug != nil {
+                Picker("View", selection: $activeTab) {
+                    ForEach(WorkspaceTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 300)
+            }
+        }
+        .padding(.horizontal, BinderTheme.spacingMD)
+        .padding(.vertical, BinderTheme.spacingSM)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var sidebar: some View {
+        List(selection: Binding(
+            get: { appState.selectedProjectSlug },
+            set: { if let slug = $0 { appState.selectProject(slug) } }
+        )) {
+            Section("Projects") {
+                ForEach(appState.projects, id: \.slug) { project in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(project.name)
+                                .font(BinderTheme.bodyFont.weight(.medium))
+                            Text("~\(project.totalTokens) tok")
+                                .font(BinderTheme.captionFont)
+                                .foregroundStyle(BinderTheme.textSecondary)
+                        }
+                        Spacer()
+                        if project.inboxCount > 0 {
+                            Text("\(project.inboxCount)")
+                                .font(BinderTheme.badgeFont)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(BinderTheme.accent.opacity(0.18), in: Capsule())
+                        }
+                    }
+                    .tag(project.slug)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    @ViewBuilder
+    private var detailArea: some View {
+        if let slug = appState.selectedProjectSlug {
+            switch activeTab {
+            case .inbox:
+                inboxSortView(projectSlug: slug)
+            case .sections:
+                sectionsEditorView(projectSlug: slug)
+            case .files:
+                filesGalleryView(projectSlug: slug)
+            case .history:
+                historyView
+            }
+        } else {
+            ContentUnavailableView(
+                "No Project Selected",
+                systemImage: "folder",
+                description: Text("Create a project with the + button to start collecting clips and sections.")
+            )
+        }
+    }
+
+    private func inboxSortView(projectSlug: String) -> some View {
+        HSplitView {
+            VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
+                Text("Inbox (\(appState.inboxClips.count))")
+                    .font(BinderTheme.titleFont)
+                    .padding([.top, .horizontal], BinderTheme.spacingMD)
+
+                if appState.inboxClips.isEmpty {
+                    ContentUnavailableView(
+                        "Inbox Empty",
+                        systemImage: "tray",
+                        description: Text("Press \(appState.hotKeyManager.combo(for: .captureSelection).displayString) in any app to clip text, images, or files here.")
+                    )
+                } else {
+                    List(appState.inboxClips, id: \.id) { clip in
+                        VStack(alignment: .leading, spacing: BinderTheme.spacingXS) {
+                            HStack {
+                                Image(systemName: clip.kind == .file ? "doc.fill" : "text.alignleft")
+                                    .font(BinderTheme.captionFont)
+                                    .foregroundStyle(BinderTheme.accent)
+                                Text(clip.sourceApp ?? "Clip")
+                                    .font(BinderTheme.captionFont.weight(.semibold))
+                                if let title = clip.sourceTitle {
+                                    Text("· \(title)")
+                                        .font(BinderTheme.captionFont)
+                                        .foregroundStyle(BinderTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text("~\(clip.tokens) tok")
+                                    .font(BinderTheme.badgeFont)
+                                    .foregroundStyle(BinderTheme.textSecondary)
+                            }
+                            if let note = clip.note, !note.isEmpty {
+                                Text(note)
+                                    .font(BinderTheme.captionFont.italic())
+                                    .foregroundStyle(BinderTheme.accent)
+                            }
+                            if clip.kind == .file, let fileRef = clip.file,
+                               let img = loadProjectImage(projectSlug: projectSlug, relativeOrAbsPath: fileRef) {
+                                Image(nsImage: img)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxHeight: 90)
+                                    .clipShape(RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
+                            } else {
+                                Text(clip.body.trimmingCharacters(in: .whitespacesAndNewlines))
+                                    .font(BinderTheme.bodyFont)
+                                    .lineLimit(3)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .draggable(clip.id)
+                        .contextMenu {
+                            Menu("File into section…") {
+                                ForEach(appState.sections, id: \.slug) { sec in
+                                    Button(sec.title) {
+                                        appState.fileClip(project: projectSlug, clipID: clip.id, intoSection: sec.slug)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(minWidth: 320)
+
+            VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
+                Text("Drop onto a Section to File")
+                    .font(BinderTheme.titleFont)
+                    .padding([.top, .horizontal], BinderTheme.spacingMD)
+
+                ScrollView {
+                    VStack(spacing: BinderTheme.spacingSM) {
+                        ForEach(appState.sections, id: \.slug) { section in
+                            let isTargeted = hoveredSectionSlug == section.slug
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(section.title)
+                                        .font(BinderTheme.bodyFont.weight(.medium))
+                                    Text("~\(section.estimatedTokens) tok")
+                                        .font(BinderTheme.captionFont)
+                                        .foregroundStyle(BinderTheme.textSecondary)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.down.doc")
+                                    .foregroundStyle(isTargeted ? BinderTheme.accent : BinderTheme.textSecondary)
+                            }
+                            .padding(BinderTheme.spacingMD)
+                            .background(
+                                isTargeted ? BinderTheme.accent.opacity(0.14) : BinderTheme.surfaceSecondary,
+                                in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusMD)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusMD)
+                                    .stroke(isTargeted ? BinderTheme.accent : BinderTheme.surfaceBorder, lineWidth: isTargeted ? 2 : 1)
+                            )
+                            .dropDestination(for: String.self) { clipIDs, _ in
+                                for id in clipIDs {
+                                    appState.fileClip(project: projectSlug, clipID: id, intoSection: section.slug)
+                                }
+                                return !clipIDs.isEmpty
+                            } isTargeted: { targeted in
+                                hoveredSectionSlug = targeted ? section.slug : nil
+                            }
+                        }
+                    }
+                    .padding(BinderTheme.spacingMD)
+                }
+            }
+            .frame(minWidth: 240, maxWidth: 320)
+        }
+    }
+
+    private func sectionsEditorView(projectSlug: String) -> some View {
+        HSplitView {
+            List(appState.sections, id: \.slug, selection: $selectedSectionSlug) { section in
+                HStack {
+                    Text(section.title)
+                        .font(BinderTheme.bodyFont)
+                    Spacer()
+                    Text("~\(section.estimatedTokens)")
+                        .font(BinderTheme.badgeFont)
+                        .foregroundStyle(BinderTheme.textSecondary)
+                }
+                .tag(section.slug)
+            }
+            .frame(minWidth: 180, maxWidth: 240)
+            .onChange(of: selectedSectionSlug) { _, _ in
+                syncSelectedSection(force: true)
+            }
+
+            if let section = appState.sections.first(where: { $0.slug == selectedSectionSlug }) {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text(section.title)
+                            .font(BinderTheme.titleFont)
+                        Text("· ~\(appState.store.estimator.estimate(draftMarkdown)) tok")
+                            .font(BinderTheme.badgeFont)
+                            .foregroundStyle(BinderTheme.textSecondary)
+                        Spacer()
+                        Toggle("Preview", isOn: $showPreview)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        Button("Save") {
+                            appState.saveSection(
+                                project: projectSlug,
+                                section: section.slug,
+                                baseVersion: section.baseVersion,
+                                content: draftMarkdown
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(draftMarkdown == section.content)
+                    }
+                    .padding(BinderTheme.spacingMD)
+
+                    Divider()
+
+                    if showPreview {
+                        SectionMarkdownPreview(
+                            markdown: draftMarkdown,
+                            projectURL: appState.store.projectURL(for: projectSlug)
+                        )
+                    } else {
+                        TextEditor(text: $draftMarkdown)
+                            .font(BinderTheme.monoFont)
+                            .padding(BinderTheme.spacingSM)
+                    }
+                }
+            } else {
+                ContentUnavailableView("Select a section", systemImage: "doc.text")
+            }
+        }
+    }
+
+    private func filesGalleryView(projectSlug: String) -> some View {
+        Group {
+            if appState.projectFiles.isEmpty {
+                ContentUnavailableView(
+                    "No Files Yet",
+                    systemImage: "photo.on.rectangle.angled",
+                    description: Text("Captured images, PDFs, audio, video, and other files appear here.")
+                )
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 14)], spacing: 14) {
+                        ForEach(appState.projectFiles, id: \.path) { url in
+                            VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
+                                Group {
+                                    if let img = NSImage(contentsOf: url), isImageFile(url) {
+                                        Image(nsImage: img)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fit)
+                                            .frame(maxWidth: .infinity, minHeight: 110, maxHeight: 130)
+                                    } else {
+                                        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fit)
+                                            .frame(width: 56, height: 56)
+                                            .frame(maxWidth: .infinity, minHeight: 110, maxHeight: 130)
+                                    }
+                                }
+                                .background(Color.black.opacity(0.15), in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
+
+                                Text(url.lastPathComponent)
+                                    .font(BinderTheme.captionFont.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                HStack {
+                                    Text(fileSizeString(url))
+                                        .font(BinderTheme.captionFont)
+                                        .foregroundStyle(BinderTheme.textSecondary)
+                                    Spacer()
+                                    Button("Open") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                    .controlSize(.mini)
+                                    Button("Finder") {
+                                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                            .padding(BinderTheme.spacingSM)
+                            .background(BinderTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusMD))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusMD)
+                                    .stroke(BinderTheme.surfaceBorder, lineWidth: 1)
+                            )
+                        }
+                    }
+                    .padding(BinderTheme.spacingLG)
+                }
+            }
+        }
+    }
+
+    private var historyView: some View {
+        Group {
+            if appState.historyCommits.isEmpty {
+                ContentUnavailableView("No History Yet", systemImage: "clock")
+            } else {
+                List(appState.historyCommits, id: \.hash) { commit in
+                    HStack(spacing: BinderTheme.spacingMD) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(commit.subject)
+                                .font(BinderTheme.bodyFont.weight(.medium))
+                            HStack(spacing: BinderTheme.spacingSM) {
+                                Text(commit.shortHash)
+                                    .font(BinderTheme.badgeFont)
+                                Text(commit.date.formatted(date: .abbreviated, time: .shortened))
+                                    .font(BinderTheme.captionFont)
+                            }
+                            .foregroundStyle(BinderTheme.textSecondary)
+                        }
+                        Spacer()
+                        Button("Revert") {
+                            appState.revertCommit(commit)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private func syncSelectedSection(force: Bool) {
+        guard !appState.sections.isEmpty else {
+            selectedSectionSlug = nil
+            draftMarkdown = ""
+            lastLoadedVersion = nil
+            return
+        }
+        if selectedSectionSlug == nil || !appState.sections.contains(where: { $0.slug == selectedSectionSlug }) {
+            selectedSectionSlug = appState.sections.first?.slug
+        }
+        guard let current = appState.sections.first(where: { $0.slug == selectedSectionSlug }) else { return }
+        if force || lastLoadedVersion != current.baseVersion {
+            draftMarkdown = current.content
+            lastLoadedVersion = current.baseVersion
+        }
+    }
+
+    private func isImageFile(_ url: URL) -> Bool {
+        ["png", "jpg", "jpeg", "webp", "gif", "heic"].contains(url.pathExtension.lowercased())
+    }
+
+    private func loadProjectImage(projectSlug: String, relativeOrAbsPath: String) -> NSImage? {
+        let url = relativeOrAbsPath.hasPrefix("/")
+            ? URL(fileURLWithPath: relativeOrAbsPath)
+            : appState.store.projectURL(for: projectSlug).appendingPathComponent(relativeOrAbsPath)
+        guard isImageFile(url) else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
+    private func fileSizeString(_ url: URL) -> String {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+    }
+}
+
+/// Renders block-level markdown (# headings, > quotes, - bullets, inline bold/code)
+/// alongside inline `![alt](../files/...)` images and clickable file attachments.
+private struct SectionMarkdownPreview: View {
+    let markdown: String
+    let projectURL: URL
+
+    private enum Block: Identifiable {
+        case heading(id: Int, level: Int, text: String)
+        case quote(id: Int, text: String)
+        case bullet(id: Int, text: String)
+        case text(id: Int, content: String)
+        case image(id: Int, alt: String, url: URL)
+        case fileLink(id: Int, label: String, url: URL)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _, _), .quote(let id, _), .bullet(let id, _),
+                 .text(let id, _), .image(let id, _, _), .fileLink(let id, _, _):
+                return id
+            }
+        }
+    }
+
+    private var blocks: [Block] {
+        var result: [Block] = []
+        var textBuffer: [String] = []
+        var nextID = 0
+
+        func flushText() {
+            let joined = textBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                result.append(.text(id: nextID, content: joined))
+                nextID += 1
+            }
+            textBuffer.removeAll()
+        }
+
+        for line in markdown.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("<!--") && trimmed.hasSuffix("-->") {
+                continue
+            }
+            if trimmed.isEmpty {
+                flushText()
+                continue
+            }
+            if let (isImage, label, target) = parseMarkdownMediaLine(trimmed),
+               let url = resolveLocalURL(target) {
+                flushText()
+                if isImage {
+                    result.append(.image(id: nextID, alt: label, url: url))
+                } else {
+                    result.append(.fileLink(id: nextID, label: label, url: url))
+                }
+                nextID += 1
+            } else if trimmed.hasPrefix("### ") {
+                flushText()
+                result.append(.heading(id: nextID, level: 3, text: String(trimmed.dropFirst(4))))
+                nextID += 1
+            } else if trimmed.hasPrefix("## ") {
+                flushText()
+                result.append(.heading(id: nextID, level: 2, text: String(trimmed.dropFirst(3))))
+                nextID += 1
+            } else if trimmed.hasPrefix("# ") {
+                flushText()
+                result.append(.heading(id: nextID, level: 1, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+            } else if trimmed.hasPrefix("> ") {
+                flushText()
+                result.append(.quote(id: nextID, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                flushText()
+                result.append(.bullet(id: nextID, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+            } else {
+                textBuffer.append(line)
+            }
+        }
+        flushText()
+        return result
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
+                ForEach(blocks) { block in
+                    switch block {
+                    case .heading(_, let level, let text):
+                        Text(LocalizedStringKey(text))
+                            .font(level == 1 ? .title.bold() : (level == 2 ? .title2.bold() : .title3.weight(.semibold)))
+                            .padding(.top, level == 1 ? 6 : 4)
+                            .textSelection(.enabled)
+                    case .quote(_, let text):
+                        HStack(alignment: .top, spacing: 8) {
+                            Rectangle()
+                                .fill(BinderTheme.accent.opacity(0.6))
+                                .frame(width: 3)
+                            Text(LocalizedStringKey(text))
+                                .font(BinderTheme.bodyFont.italic())
+                                .foregroundStyle(BinderTheme.textSecondary)
+                                .textSelection(.enabled)
+                        }
+                    case .bullet(_, let text):
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("•")
+                                .font(BinderTheme.bodyFont.bold())
+                            Text(LocalizedStringKey(text))
+                                .font(BinderTheme.bodyFont)
+                                .textSelection(.enabled)
+                        }
+                    case .text(_, let content):
+                        Text(LocalizedStringKey(content))
+                            .font(BinderTheme.bodyFont)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    case .image(_, let alt, let url):
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let img = NSImage(contentsOf: url) {
+                                Image(nsImage: img)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxWidth: 480, maxHeight: 320)
+                                    .clipShape(RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusMD))
+                                    .onTapGesture { NSWorkspace.shared.open(url) }
+                            }
+                            HStack(spacing: BinderTheme.spacingSM) {
+                                Text(alt)
+                                    .font(BinderTheme.captionFont)
+                                    .foregroundStyle(BinderTheme.textSecondary)
+                                Button("Open") { NSWorkspace.shared.open(url) }
+                                    .controlSize(.mini)
+                            }
+                        }
+                    case .fileLink(_, let label, let url):
+                        HStack(spacing: BinderTheme.spacingSM) {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                                .resizable()
+                                .frame(width: 22, height: 22)
+                            Text(label)
+                                .font(BinderTheme.bodyFont.weight(.medium))
+                            Spacer()
+                            Button("Open") { NSWorkspace.shared.open(url) }
+                                .controlSize(.small)
+                            Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                .controlSize(.small)
+                        }
+                        .padding(BinderTheme.spacingSM)
+                        .background(BinderTheme.surfaceSecondary, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
+                    }
+                }
+            }
+            .padding(BinderTheme.spacingLG)
+        }
+    }
+
+    private func parseMarkdownMediaLine(_ line: String) -> (isImage: Bool, label: String, target: String)? {
+        let isImage = line.hasPrefix("![")
+        let prefix = isImage ? "![" : "["
+        guard line.hasPrefix(prefix),
+              let mid = line.range(of: "]("),
+              line.hasSuffix(")") else {
+            return nil
+        }
+        let labelStart = line.index(line.startIndex, offsetBy: prefix.count)
+        let label = String(line[labelStart..<mid.lowerBound])
+        let targetEnd = line.index(before: line.endIndex)
+        let target = String(line[mid.upperBound..<targetEnd])
+        guard target.contains("files/") || target.hasPrefix("/") else { return nil }
+        return (isImage, label, target)
+    }
+
+    private func resolveLocalURL(_ target: String) -> URL? {
+        if target.hasPrefix("/") {
+            return URL(fileURLWithPath: target)
+        }
+        let cleaned = target.hasPrefix("../") ? String(target.dropFirst(3)) : target
+        let url = projectURL.appendingPathComponent(cleaned)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+}
+
+private struct NewProjectSheet: View {
+    let appState: BinderAppState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String = ""
+    @State private var description: String = ""
+    @State private var repoPath: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: BinderTheme.spacingMD) {
+            Text("New Project")
+                .font(.headline)
+
+            TextField("Project name (e.g. Acme API)", text: $name)
+                .textFieldStyle(.roundedBorder)
+            TextField("Short description (optional)", text: $description)
+                .textFieldStyle(.roundedBorder)
+            TextField("Linked repo path (optional, e.g. ~/code/acme-api)", text: $repoPath)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Create") {
+                    appState.createProject(name: name, description: description, repo: repoPath)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(BinderTheme.spacingLG)
+        .frame(width: 400)
+    }
+}

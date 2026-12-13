@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+APP_DIR="$ROOT_DIR/build/Binder.app"
+MACOS_DIR="$APP_DIR/Contents/MacOS"
+RESOURCES_DIR="$APP_DIR/Contents/Resources"
+
+echo "Building BinderApp and binder-mcp..."
+cd "$ROOT_DIR"
+swift build -c release --product BinderApp
+swift build -c release --product binder-mcp
+
+BIN_DIR="$(swift build -c release --show-bin-path)"
+
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$BIN_DIR/BinderApp" "$MACOS_DIR/Binder"
+cp "$BIN_DIR/binder-mcp" "$MACOS_DIR/binder-mcp"
+
+cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>Binder</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.jgreeninfotech.binder</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Binder</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Add File to Binder</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>addToBinder</string>
+            <key>NSPortName</key>
+            <string>Binder</string>
+            <key>NSSendFileTypes</key>
+            <array>
+                <string>public.item</string>
+            </array>
+            <key>NSSendTypes</key>
+            <array>
+                <string>NSFilenamesPboardType</string>
+                <string>public.file-url</string>
+            </array>
+        </dict>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Add Text to Binder</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>addToBinder</string>
+            <key>NSPortName</key>
+            <string>Binder</string>
+            <key>NSSendTypes</key>
+            <array>
+                <string>NSStringPboardType</string>
+                <string>public.plain-text</string>
+                <string>public.utf8-plain-text</string>
+            </array>
+        </dict>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Add Image to Binder</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>addToBinder</string>
+            <key>NSPortName</key>
+            <string>Binder</string>
+            <key>NSSendTypes</key>
+            <array>
+                <string>NSPNGPboardType</string>
+                <string>NSTIFFPboardType</string>
+                <string>public.image</string>
+                <string>public.png</string>
+                <string>public.tiff</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Any File</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.item</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>
+PLIST
+
+echo "Bundled: $APP_DIR"
+echo "Run with: open \"$APP_DIR\""

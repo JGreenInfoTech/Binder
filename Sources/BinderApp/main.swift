@@ -1,0 +1,144 @@
+import AppKit
+import BinderCore
+import SwiftUI
+
+@MainActor
+final class BinderAppDelegate: NSObject, NSApplicationDelegate {
+    private var appState: BinderAppState!
+    private var capturePanelController: CapturePanelController!
+    private var menuBarController: MenuBarController!
+    private var mainWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        appState = BinderAppState()
+        appState.applyDockVisibility()
+        capturePanelController = CapturePanelController(appState: appState)
+
+        menuBarController = MenuBarController(
+            appState: appState,
+            onCapture: { [weak self] in self?.triggerSelectionCapture() },
+            onOpenMainWindow: { [weak self] in self?.showMainWindow() },
+            onOpenSettings: { [weak self] in self?.showSettingsWindow() },
+            onFileDropped: { [weak self] url in self?.capturePanelController.show(droppedFileURL: url) }
+        )
+
+        appState.hotKeyManager.register(action: .captureSelection) { [weak self] in
+            self?.triggerSelectionCapture()
+        }
+        appState.hotKeyManager.register(action: .openBinder) { [weak self] in
+            self?.showMainWindow()
+        }
+
+        // Register macOS Services provider for right-click "Services -> Add ... to Binder".
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+
+        if !AccessibilityHelper.isTrusted {
+            AccessibilityHelper.requestPermissionPrompt()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if let first = urls.first {
+            capturePanelController.show(droppedFileURL: first)
+        }
+    }
+
+    @objc func addToBinder(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        if let urls = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let first = urls.first {
+            capturePanelController.show(droppedFileURL: first)
+            return
+        }
+        if let png = pboard.data(forType: .png) {
+            capturePanelController.show(captured: CapturedInput(imageData: png, sourceApp: "Services"))
+            return
+        }
+        if let tiff = pboard.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            capturePanelController.show(captured: CapturedInput(imageData: png, sourceApp: "Services"))
+            return
+        }
+        if let text = pboard.string(forType: .string), !text.isEmpty {
+            capturePanelController.show(captured: CapturedInput(
+                text: text,
+                sourceApp: "Services",
+                secretWarning: SecretDetector.detect(in: text)
+            ))
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        appState?.shutdown()
+    }
+
+    private func triggerSelectionCapture() {
+        Task { @MainActor in
+            let captured = await SelectionReader.captureCurrentSelection()
+            capturePanelController.show(captured: captured)
+        }
+    }
+
+    private func showMainWindow() {
+        appState.refreshAll()
+        if let window = mainWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 620),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Binder"
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: MainWindowView(appState: appState))
+        self.mainWindow = window
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func showSettingsWindow() {
+        if let window = settingsWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 340),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Binder Settings"
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: SettingsView(appState: appState))
+        self.settingsWindow = window
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+}
+
+let app = NSApplication.shared
+let delegate = BinderAppDelegate()
+app.delegate = delegate
+app.run()

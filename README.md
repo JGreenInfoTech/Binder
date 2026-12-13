@@ -1,0 +1,55 @@
+# Binder
+
+Local-first macOS app and MCP server that collects project context (text clips, images, PDFs, audio/video, and living markdown sections) and shares it safely with coding agents like Claude Code and Antigravity.
+
+## Architecture
+
+- **`BinderCore`** (`Sources/BinderCore`): Shared Swift library for the plain-file store (`~/Binder/`), YAML `project.yaml` and clip frontmatter, `base_version` optimistic concurrency, offline token estimation, budgeted context packs, explicit-path git commits/reverts, SQLite FTS5 search (WAL mode + file-scan fallback), PDF/image reading, and atomic `.request.json` / `.result.json` proposal IPC.
+- **`BinderApp`** (`Sources/BinderApp`): Native SwiftUI/AppKit macOS menu bar app (optional Dock icon in Settings) with global hotkeys (`⌃⌥B` capture, `⌃⌥O` open Binder), non-activating floating capture panel, secret-pattern warnings, macOS Services (**Add File / Text / Image to Binder**), drag-and-drop inbox sorting, markdown editor + preview, Files gallery, and per-project git History with Revert.
+- **`binder-mcp`** (`Sources/binder-mcp`): Stdio MCP server built on `modelcontextprotocol/swift-sdk` exposing 9 tools (`list_projects`, `get_context_pack`, `read_section`, `list_inbox`, `read_clip`, `search`, `add_clip`, `propose_changes`, `get_proposal`), with automatic project detection from `cwd` via `project.yaml`'s `repo:` field.
+
+## Requirements
+
+- macOS 14+
+- Swift 6+ (Xcode Command Line Tools is sufficient—full Xcode is not required)
+
+## Build, Test & Run
+
+```bash
+# Build all targets
+swift build
+
+# Run BinderCore test suite
+swift run BinderCoreTests
+
+# Bundle release Binder.app (includes Binder + binder-mcp)
+./scripts/bundle-app.sh
+open build/Binder.app
+```
+
+## Connecting Agents
+
+Install/symlink `binder-mcp` (for example to `~/.local/bin/binder-mcp`):
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/build/Binder.app/Contents/MacOS/binder-mcp" ~/.local/bin/binder-mcp
+```
+
+### Claude Code (global)
+```bash
+claude mcp add --transport stdio binder -- ~/.local/bin/binder-mcp
+```
+
+### Antigravity (`~/.gemini/config/mcp_config.json`)
+```json
+{
+  "mcpServers": {
+    "binder": {
+      "command": "/Users/<you>/.local/bin/binder-mcp"
+    }
+  }
+}
+```
+
+Set `repo: ~/path/to/your-repo` in a project's `project.yaml` and `binder-mcp` will automatically select that project whenever an agent runs inside that repo (or pass `--project <slug>` to override).
