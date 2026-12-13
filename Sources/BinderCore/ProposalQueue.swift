@@ -85,6 +85,21 @@ public final class AppLock {
     }
 }
 
+public struct ProposalRecord: Sendable, Equatable, Identifiable {
+    public var id: String { request.id }
+    public var request: ProposalRequest
+    public var result: ProposalResult?
+
+    public init(request: ProposalRequest, result: ProposalResult? = nil) {
+        self.request = request
+        self.result = result
+    }
+
+    public var status: ProposalStatus {
+        result?.status ?? .pending
+    }
+}
+
 /// Atomic file-backed proposal queue in `.binder/proposals/`.
 /// `binder-mcp` writes `<id>.request.json`; `Binder.app` writes `<id>.result.json`.
 public struct ProposalQueue: Sendable {
@@ -158,5 +173,25 @@ public struct ProposalQueue: Sendable {
             pending.append(try decoder.decode(ProposalRequest.self, from: data))
         }
         return pending.sorted { $0.created < $1.created }
+    }
+
+    /// Returns all proposal records (pending, deferred, and decided), newest first.
+    public func listAllRecords(limit: Int = 100) throws -> [ProposalRecord] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: proposalsURL.path) else { return [] }
+        let urls = try fm.contentsOfDirectory(at: proposalsURL, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasSuffix(".request.json") }
+
+        var records: [ProposalRecord] = []
+        let decoder = makeDecoder()
+        for url in urls {
+            guard let data = try? Data(contentsOf: url),
+                  let req = try? decoder.decode(ProposalRequest.self, from: data) else {
+                continue
+            }
+            let res = try? readResult(id: req.id)
+            records.append(ProposalRecord(request: req, result: res))
+        }
+        return Array(records.sorted { $0.request.created > $1.request.created }.prefix(limit))
     }
 }

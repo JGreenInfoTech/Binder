@@ -6,6 +6,7 @@ import SwiftUI
 final class BinderAppDelegate: NSObject, NSApplicationDelegate {
     private var appState: BinderAppState!
     private var capturePanelController: CapturePanelController!
+    private var reviewPanelController: ReviewPanelController!
     private var menuBarController: MenuBarController!
     private var mainWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -14,14 +15,24 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
         appState = BinderAppState()
         appState.applyDockVisibility()
         capturePanelController = CapturePanelController(appState: appState)
+        reviewPanelController = ReviewPanelController(watcher: appState.proposalWatcher)
 
         menuBarController = MenuBarController(
             appState: appState,
             onCapture: { [weak self] in self?.triggerSelectionCapture() },
             onOpenMainWindow: { [weak self] in self?.showMainWindow() },
+            onOpenReviewPanel: { [weak self] in self?.reviewPanelController.show() },
             onOpenSettings: { [weak self] in self?.showSettingsWindow() },
             onFileDropped: { [weak self] url in self?.capturePanelController.show(droppedFileURL: url) }
         )
+
+        appState.proposalWatcher.onPendingCountChanged = { [weak self] count in
+            self?.menuBarController.updateBadge(pendingCount: count)
+        }
+        appState.proposalWatcher.onNewReviewItemArrived = { [weak self] in
+            self?.reviewPanelController.show()
+        }
+        menuBarController.updateBadge(pendingCount: appState.proposalWatcher.pendingItems.count)
 
         appState.hotKeyManager.register(action: .captureSelection) { [weak self] in
             self?.triggerSelectionCapture()
@@ -122,7 +133,7 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 340),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 390),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

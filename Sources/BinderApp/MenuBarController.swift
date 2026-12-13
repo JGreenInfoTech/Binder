@@ -39,26 +39,40 @@ final class MenuBarController: NSObject {
     private let appState: BinderAppState
     private let onCapture: () -> Void
     private let onOpenMainWindow: () -> Void
+    private let onOpenReviewPanel: () -> Void
     private let onOpenSettings: () -> Void
     private let onFileDropped: (URL) -> Void
 
     private var quietModeMenuItem: NSMenuItem?
+    private var reviewMenuItem: NSMenuItem?
 
     init(
         appState: BinderAppState,
         onCapture: @escaping () -> Void,
         onOpenMainWindow: @escaping () -> Void,
+        onOpenReviewPanel: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onFileDropped: @escaping (URL) -> Void
     ) {
         self.appState = appState
         self.onCapture = onCapture
         self.onOpenMainWindow = onOpenMainWindow
+        self.onOpenReviewPanel = onOpenReviewPanel
         self.onOpenSettings = onOpenSettings
         self.onFileDropped = onFileDropped
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         configureStatusItem()
+    }
+
+    func updateBadge(pendingCount: Int) {
+        if let button = statusItem.button {
+            button.title = pendingCount > 0 ? " \(pendingCount)" : ""
+        }
+        if let reviewItem = reviewMenuItem {
+            reviewItem.isHidden = pendingCount == 0
+            reviewItem.title = "Review Pending Proposals (\(pendingCount))"
+        }
     }
 
     private func configureStatusItem() {
@@ -83,6 +97,12 @@ final class MenuBarController: NSObject {
         openItem.target = self
         menu.addItem(openItem)
 
+        let reviewItem = NSMenuItem(title: "Review Pending Proposals", action: #selector(handleOpenReview), keyEquivalent: "")
+        reviewItem.target = self
+        reviewItem.isHidden = true
+        self.reviewMenuItem = reviewItem
+        menu.addItem(reviewItem)
+
         menu.addItem(.separator())
 
         let quietItem = NSMenuItem(title: "Quiet Mode", action: #selector(handleToggleQuiet), keyEquivalent: "")
@@ -106,6 +126,7 @@ final class MenuBarController: NSObject {
 
     @objc private func handleCapture() { onCapture() }
     @objc private func handleOpenMain() { onOpenMainWindow() }
+    @objc private func handleOpenReview() { onOpenReviewPanel() }
     @objc private func handleOpenSettings() { onOpenSettings() }
 
     @objc private func handleToggleQuiet() {

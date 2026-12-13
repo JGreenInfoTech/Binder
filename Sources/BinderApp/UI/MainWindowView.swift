@@ -18,6 +18,7 @@ struct MainWindowView: View {
         case inbox = "Inbox"
         case sections = "Sections"
         case files = "Files"
+        case proposals = "Proposals"
         case history = "History"
         var id: String { rawValue }
     }
@@ -98,7 +99,7 @@ struct MainWindowView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 300)
+                .frame(width: 370)
             }
         }
         .padding(.horizontal, BinderTheme.spacingMD)
@@ -147,6 +148,8 @@ struct MainWindowView: View {
                 sectionsEditorView(projectSlug: slug)
             case .files:
                 filesGalleryView(projectSlug: slug)
+            case .proposals:
+                proposalsListView(projectSlug: slug)
             case .history:
                 historyView
             }
@@ -397,6 +400,75 @@ struct MainWindowView: View {
                 }
             }
         }
+    }
+
+    private func proposalsListView(projectSlug: String) -> some View {
+        let records = appState.proposalWatcher.allRecords.filter { $0.request.project == projectSlug }
+        return Group {
+            if records.isEmpty {
+                ContentUnavailableView(
+                    "No Proposals Yet",
+                    systemImage: "sparkles",
+                    description: Text("When Claude Code or Antigravity proposes changes via binder-mcp, they appear here.")
+                )
+            } else {
+                List(records) { record in
+                    HStack(spacing: BinderTheme.spacingMD) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(record.request.agent)
+                                    .font(BinderTheme.bodyFont.weight(.semibold))
+                                Text("· \(record.request.ops.map(\.opName).joined(separator: ", "))")
+                                    .font(BinderTheme.captionFont)
+                                    .foregroundStyle(BinderTheme.textSecondary)
+                                statusPill(record.status)
+                            }
+                            Text(record.request.reason)
+                                .font(BinderTheme.bodyFont)
+                            if let note = record.result?.note, !note.isEmpty {
+                                Text("Note: \(note)")
+                                    .font(BinderTheme.captionFont.italic())
+                                    .foregroundStyle(BinderTheme.textSecondary)
+                            }
+                            HStack(spacing: 8) {
+                                Text(record.request.created.formatted(date: .abbreviated, time: .shortened))
+                                    .font(BinderTheme.captionFont)
+                                    .foregroundStyle(BinderTheme.textSecondary)
+                                if let hash = record.result?.commitHash {
+                                    Text(String(hash.prefix(7)))
+                                        .font(BinderTheme.badgeFont)
+                                        .foregroundStyle(BinderTheme.textSecondary)
+                                }
+                            }
+                        }
+                        Spacer()
+                        if record.status == .pending || record.status == .deferred {
+                            Button("Review") {
+                                appState.proposalWatcher.reopenForReview(record: record)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private func statusPill(_ status: ProposalStatus) -> some View {
+        let color: Color
+        switch status {
+        case .applied: color = .green
+        case .pending, .deferred: color = .orange
+        case .rejected, .stale, .expired, .failed: color = .red
+        }
+        return Text(status.rawValue)
+            .font(BinderTheme.badgeFont)
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15), in: Capsule())
     }
 
     private var historyView: some View {

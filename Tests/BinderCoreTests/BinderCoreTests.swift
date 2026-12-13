@@ -32,7 +32,8 @@ struct BinderCoreTestRunner {
             ("Atomic proposal queue and AppLock running/Quiet Mode inspection", testAtomicProposalQueueAndAppLock),
             ("Git explicit-path staging isolates uncommitted captures during commit and revert", testGitExplicitPathCommitsAndRevertIsolation),
             ("SQLite FTS5 search (WAL read-only) and direct-file fallback", testSearchFTS5AndFallback),
-            ("ClipMediaReader reads image base64 and plain-text file clips", testClipMediaReader)
+            ("ClipMediaReader reads image base64 and plain-text file clips", testClipMediaReader),
+            ("ProposalApplier atomic apply, stale rejection, expiry, and diffs", testProposalApplierAtomicityAndDiffs)
         ]
 
         var passed = 0
@@ -373,5 +374,78 @@ struct BinderCoreTestRunner {
         } else {
             throw TestFailure(message: "Expected .image payload, got \(payload)")
         }
+    }
+
+    static func testProposalApplierAtomicityAndDiffs() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let git = GitRepository(rootURL: tempDir)
+        let applier = ProposalApplier(store: store, git: git)
+
+        let (_, _, projectPaths) = try store.createProject(name: "Acme API")
+        try git.commit(paths: projectPaths, actor: "user", reason: "Init project")
+        let (clip, clipPath) = try store.addTextClip(project: "acme-api", text: "Rate limit is 100/min.", id: "c1a2")
+        try git.commit(paths: [clipPath], actor: "user", reason: "Capture clip")
+
+        let arch = try store.readSection(project: "acme-api", section: "architecture")
+
+        // 1. Preview diff & token delta
+        let req = ProposalRequest(
+            id: "p_apply1",
+            project: "acme-api",
+            agent: "claude-code",
+            reason: "Consolidate rate limit clip",
+            ops: [
+                .updateSection(
+                    section: "architecture",
+                    baseVersion: arch.baseVersion,
+                    content: "# Architecture\n\n## Rate Limits\n100 requests per minute.\n",
+                    edits: nil
+                ),
+                .archiveClips(clipIDs: [clip.id])
+            ]
+        )
+        let preview = try applier.preview(req)
+        try expect(!preview.isStale)
+        try expect(preview.operations.count == 2)
+        try expect(preview.totalAddedTokens > 0)
+
+        // 2. Apply atomically -> 1 git commit, clip archived, section updated
+        let result = applier.apply(req, reviewerNote: "Ship it")
+        try expect(result.status == .applied, "expected applied, got \(result)")
+        try expect(result.commitHash != nil)
+        try expect(result.note == "Ship it")
+        try expect(try store.listInbox(project: "acme-api").isEmpty)
+        try expect(try store.listArchive(project: "acme-api").map(\.id) == [clip.id])
+
+        // 3. Stale base_version must fail atomically without archiving a second clip
+        let (clip2, _) = try store.addTextClip(project: "acme-api", text: "Second clip", id: "c2b3")
+        let staleReq = ProposalRequest(
+            id: "p_stale1",
+            project: "acme-api",
+            agent: "claude-code",
+            reason: "Stale update",
+            ops: [
+                .archiveClips(clipIDs: [clip2.id]),
+                .updateSection(section: "architecture", baseVersion: arch.baseVersion, content: "Overwrite", edits: nil)
+            ]
+        )
+        let staleRes = applier.apply(staleReq)
+        try expect(staleRes.status == .stale, "expected stale, got \(staleRes)")
+        try expect(try store.listInbox(project: "acme-api").map(\.id) == [clip2.id], "clip2 must remain in inbox")
+
+        // 4. 7-day expiration
+        let oldDate = Date().addingTimeInterval(-(8 * 24 * 60 * 60))
+        let expiredReq = ProposalRequest(
+            id: "p_old1",
+            project: "acme-api",
+            agent: "claude-code",
+            reason: "Old proposal",
+            ops: [.addClip(text: "old", source: nil, note: nil)],
+            created: oldDate
+        )
+        let expiredRes = applier.apply(expiredReq)
+        try expect(expiredRes.status == .expired)
     }
 }

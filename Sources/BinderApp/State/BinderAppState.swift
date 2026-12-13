@@ -10,6 +10,7 @@ final class BinderAppState {
     let git: GitRepository
     let commitScheduler: CaptureCommitScheduler
     let hotKeyManager: GlobalHotKeyManager
+    let proposalWatcher: ProposalWatcher
     private var appLock: AppLock?
 
     var projects: [ProjectSummary] = []
@@ -47,6 +48,8 @@ final class BinderAppState {
         self.git = GitRepository(rootURL: store.rootURL)
         self.commitScheduler = CaptureCommitScheduler(git: self.git)
         self.hotKeyManager = GlobalHotKeyManager()
+        var quietCheck: () -> Bool = { false }
+        self.proposalWatcher = ProposalWatcher(store: store, git: self.git, isQuietMode: { quietCheck() })
         self.recentProjectSlugs = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
         if UserDefaults.standard.object(forKey: alwaysShowSectionPickerKey) == nil {
             self.alwaysShowSectionPicker = true
@@ -54,6 +57,11 @@ final class BinderAppState {
             self.alwaysShowSectionPicker = UserDefaults.standard.bool(forKey: alwaysShowSectionPickerKey)
         }
         self.showInDock = UserDefaults.standard.bool(forKey: showInDockKey)
+
+        quietCheck = { [weak self] in self?.quietMode ?? false }
+        self.proposalWatcher.onStoreMutated = { [weak self] in
+            self?.refreshAll()
+        }
 
         do {
             try store.initializeIfNeeded()
@@ -63,9 +71,11 @@ final class BinderAppState {
         }
 
         refreshAll()
+        self.proposalWatcher.start()
     }
 
     func shutdown() {
+        proposalWatcher.stop()
         commitScheduler.flushNow()
         appLock?.release()
         appLock = nil

@@ -6,6 +6,7 @@ struct SettingsView: View {
     @State private var axTrusted: Bool = AccessibilityHelper.isTrusted
     @State private var captureCombo: HotKeyCombo
     @State private var openBinderCombo: HotKeyCombo
+    @State private var cliInstallStatus: String?
 
     init(appState: BinderAppState) {
         self.appState = appState
@@ -67,7 +68,7 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Storage") {
+            Section("Storage & Agents") {
                 HStack {
                     Text("Binder Root")
                     Spacer()
@@ -81,12 +82,49 @@ struct SettingsView: View {
                     }
                     .controlSize(.small)
                 }
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Command-Line MCP Helper")
+                            .font(BinderTheme.bodyFont)
+                        Text(cliInstallStatus ?? "Links ~/.local/bin/binder-mcp for Claude Code and Antigravity.")
+                            .font(BinderTheme.captionFont)
+                            .foregroundStyle(BinderTheme.textSecondary)
+                    }
+                    Spacer()
+                    Button("Install Helper") {
+                        installCLIHelper()
+                    }
+                    .controlSize(.small)
+                }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 340)
+        .frame(width: 480, height: 390)
         .onAppear {
             axTrusted = AccessibilityHelper.isTrusted
+        }
+    }
+
+    private func installCLIHelper() {
+        guard let helperURL = Bundle.main.executableURL?
+            .deletingLastPathComponent()
+            .appendingPathComponent("binder-mcp"),
+              FileManager.default.fileExists(atPath: helperURL.path) else {
+            cliInstallStatus = "binder-mcp not found inside app bundle."
+            return
+        }
+        let binDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin", isDirectory: true)
+        let dest = binDir.appendingPathComponent("binder-mcp")
+        do {
+            try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.createSymbolicLink(at: dest, withDestinationURL: helperURL)
+            cliInstallStatus = "Linked to ~/.local/bin/binder-mcp"
+        } catch {
+            cliInstallStatus = "Failed: \(error.localizedDescription)"
         }
     }
 }
