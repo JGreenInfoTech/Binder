@@ -28,6 +28,8 @@ struct BinderCoreTestRunner {
             ("Clip frontmatter round-trip, inbox sorting, and filing into section", testClipFrontmatterRoundTripAndFiling),
             ("Section base_version optimistic concurrency and search-replace edits", testSectionOptimisticConcurrencyAndEdits),
             ("Log-style slicing and token-budgeted context pack with manifest", testLogSectionSlicingAndContextPackBudgeting),
+            ("Context pack limits include oversized metadata", testPackLimits),
+            ("Draft recovery, isolation and cleanup", testDraftFiles),
             ("Policy evaluation enforces strictest rule, section overrides, and clip burst cap", testPolicyEvaluationAndBurstLimit),
             ("Atomic proposal queue and AppLock running/Quiet Mode inspection", testAtomicProposalQueueAndAppLock),
             ("Git explicit-path staging isolates uncommitted captures during commit and revert", testGitExplicitPathCommitsAndRevertIsolation),
@@ -221,6 +223,7 @@ struct BinderCoreTestRunner {
             includeOverride: ["overview", "decisions(last 2)", "architecture", "open-questions"]
         )
 
+        try expect(pack.usedTokens <= 450)
         try expect(pack.markdown.contains("Latest decision"))
         try expect(pack.markdown.contains("Middle decision"))
         try expect(!pack.markdown.contains("Old decision"))
@@ -232,6 +235,44 @@ struct BinderCoreTestRunner {
         try expect(statusBySlug["open-questions"] == .skipped)
         try expect(statusBySlug["references"] == .skipped)
         try expect(pack.markdown.contains("Context Pack Manifest"))
+    }
+
+    static func testPackLimits() throws {
+        var config = ProjectConfig(name: "Budget", description: String(repeating: "Details ", count: 500))
+        config.sections += (1...60).map {
+            SectionDefinition(slug: "extra-\($0)", title: String(repeating: "Long title ", count: 25))
+        }
+        let section = SectionContent(slug: "overview", title: "Overview", style: .prose,
+                                     content: "Useful context", estimatedTokens: 5)
+        for ratio in [1.0, 3.0, 4.5] {
+            let estimator = TokenEstimator(charsPerToken: ratio)
+            let builder = ContextPackBuilder(estimator: estimator)
+            for limit in [0, 1, 15, 99, 100, 450, 10_000] {
+                let pack = builder.build(projectSlug: "budget", config: config, sections: ["overview": section],
+                                         budgetOverride: limit, includeOverride: ["overview"])
+                try expect(pack.usedTokens == estimator.estimate(pack.markdown))
+                try expect(pack.usedTokens <= limit)
+                try expect(pack.manifest.count == config.sections.count)
+                if limit >= 450 { try expect(pack.markdown.contains("Useful context")) }
+            }
+        }
+    }
+
+    static func testDraftFiles() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = DraftFile(directory: dir, project: "alpha", section: "overview")
+        try expect(try file.read() == nil)
+        let draft = SectionDraft(baseVersion: "original", content: "Unsaved 📝")
+        try file.write(draft)
+        try expect(try DraftFile(directory: dir, project: "alpha", section: "overview").read() == draft)
+        try expect(try DraftFile(directory: dir, project: "beta", section: "overview").read() == nil)
+        try expect(try DraftFile(directory: dir, project: "alpha", section: "notes").read() == nil)
+        try file.write(SectionDraft(baseVersion: "original", content: ""))
+        try expect(try file.read()?.content == "")
+        try file.write(nil)
+        try file.write(nil)
+        try expect(try file.read() == nil)
     }
 
     static func testPolicyEvaluationAndBurstLimit() throws {

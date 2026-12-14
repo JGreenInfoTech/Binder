@@ -69,7 +69,7 @@ public struct ContextPackBuilder: Sendable {
         includeOverride: [String]? = nil,
         builtAt: Date = Date()
     ) -> ContextPack {
-        let budget = max(100, budgetOverride ?? config.contextPack.budget)
+        let budget = max(0, budgetOverride ?? config.contextPack.budget)
         let includeSpecs = (includeOverride ?? config.contextPack.include).map(ContextPackInclude.parse)
 
         var header = "# \(config.name)\n"
@@ -78,9 +78,15 @@ public struct ContextPackBuilder: Sendable {
         }
         header += "_Context pack built \(BinderUtilities.formatISO8601(builtAt)) · Budget: ~\(budget) tokens_\n"
 
-        // Reserve a small allowance for the manifest footer so the total stays within budget.
-        let manifestReserve = 120
-        var remaining = max(0, budget - estimator.estimate(header) - manifestReserve)
+        let summary = "### Context Pack Manifest\nDetails omitted to fit budget.\n"
+        let minimum = estimator.estimate("\n" + summary)
+        if estimator.estimate(header) + minimum > budget {
+            header = "# Context pack\n"
+        }
+        // Limit manifest space so large projects still get useful section content.
+        let compactRows = config.sections.map { "- \($0.slug): included\n" }.joined()
+        let reserve = max(minimum, min(budget / 4, estimator.estimate("\n### Context Pack Manifest\n" + compactRows)))
+        var remaining = max(0, budget - estimator.estimate(header) - reserve)
 
         var bodyBlocks: [String] = [header]
         var manifest: [ContextPackManifestEntry] = []
@@ -101,7 +107,7 @@ public struct ContextPackBuilder: Sendable {
 
             let sectionHeader = "## \(section.title) (`\(section.slug)`)\n\n"
             let fullBlock = sectionHeader + preparedContent.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
-            let fullTokens = estimator.estimate(fullBlock)
+            let fullTokens = estimator.estimate("\n" + fullBlock)
 
             if budgetExhausted || remaining <= 0 {
                 manifest.append(ContextPackManifestEntry(
@@ -129,7 +135,7 @@ public struct ContextPackBuilder: Sendable {
                 let truncated = truncateAtParagraphBoundary(
                     header: sectionHeader,
                     content: preparedContent,
-                    maxTokens: remaining
+                    maxTokens: remaining - 1
                 )
                 budgetExhausted = true
                 if let truncated {
@@ -171,9 +177,19 @@ public struct ContextPackBuilder: Sendable {
         for entry in manifest {
             manifestBlock += "- `\(entry.slug)` (\(entry.title)): \(entry.status.rawValue) (~\(entry.includedTokens)/\(entry.totalTokens) tokens)\n"
         }
-        bodyBlocks.append(manifestBlock)
-
-        let fullMarkdown = bodyBlocks.joined(separator: "\n")
+        let body = bodyBlocks.joined(separator: "\n")
+        var fullMarkdown = body + "\n" + manifestBlock
+        if estimator.estimate(fullMarkdown) > budget {
+            let compact = manifest.map { "- \($0.slug): \($0.status.rawValue)\n" }.joined()
+            fullMarkdown = body + "\n### Context Pack Manifest\n" + compact
+        }
+        if estimator.estimate(fullMarkdown) > budget {
+            fullMarkdown = body + "\n" + summary
+        }
+        if estimator.estimate(fullMarkdown) > budget {
+            // Even a minimal header and summary cannot fit. All entries are skipped.
+            fullMarkdown = String("Budget too small for context pack.".prefix(budget))
+        }
         return ContextPack(
             projectSlug: projectSlug,
             projectName: config.name,
