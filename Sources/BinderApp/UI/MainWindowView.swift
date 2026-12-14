@@ -541,12 +541,13 @@ struct MainWindowView: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                         Button("Save") {
-                            appState.saveSection(
+                            guard let savedVersion = appState.saveSection(
                                 project: projectSlug,
                                 section: section.slug,
                                 baseVersion: lastLoadedVersion ?? section.baseVersion,
                                 content: draftMarkdown
-                            )
+                            ) else { return }
+                            lastLoadedVersion = savedVersion
                             lastLoadedContent = draftMarkdown
                             hasExternalDiskConflict = false
                         }

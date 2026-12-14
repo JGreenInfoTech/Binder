@@ -417,7 +417,7 @@ final class BinderAppState {
         }
     }
 
-    func saveSection(project slug: String, section sectionSlug: String, baseVersion: String, content: String) {
+    func saveSection(project slug: String, section sectionSlug: String, baseVersion: String, content: String) -> String? {
         do {
             let path = try store.updateSection(
                 project: slug,
@@ -425,12 +425,18 @@ final class BinderAppState {
                 baseVersion: baseVersion,
                 newContent: content
             )
-            _ = try git.commit(paths: [path], actor: "user", reason: "Edit \(sectionSlug)")
+            do {
+                _ = try git.commit(paths: [path], actor: "user", reason: "Edit \(sectionSlug)")
+            } catch {
+                lastError = "Section saved locally, but Git could not record it. \(error.localizedDescription)"
+            }
             externalEditWatcher.refreshBaseline()
             reindexProjectInBackground(slug)
             refreshAll()
+            return BinderUtilities.versionHash(for: content)
         } catch {
             lastError = error.localizedDescription
+            return nil
         }
     }
 
