@@ -22,7 +22,7 @@ struct MainWindowView: View {
     }
 
     @State private var pendingDestination: Destination?
-    @State private var showPreview: Bool = false
+    @State private var editorMode: EditorMode = .edit
     @State private var showNewProjectSheet: Bool = false
     @State private var showProjectSettingsSheet: Bool = false
     @State private var showNewSectionSheet: Bool = false
@@ -37,14 +37,11 @@ struct MainWindowView: View {
         draftMarkdown != lastLoadedContent
     }
 
-    private enum WorkspaceTab: String, CaseIterable, Identifiable {
-        case inbox = "Inbox"
-        case sections = "Sections"
-        case files = "Files"
-        case proposals = "Proposals"
-        case history = "History"
-        var id: String { rawValue }
-    }
+    @State private var focusMode = false
+    @State private var sectionFilter = ""
+    @State private var inboxFilter = ""
+
+    private var sidebarVisible: Bool { showSidebar && !focusMode }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -53,14 +50,19 @@ struct MainWindowView: View {
                 errorBanner(err)
             }
             Divider()
-            HStack(spacing: 0) {
-                if showSidebar {
-                    sidebar
-                        .frame(width: 220)
-                    Divider()
+            HSplitView {
+                if sidebarVisible {
+                    WorkspaceSidebar(
+                        state: appState, tab: $activeTab,
+                        select: { requestNavigation(.project($0, settings: false)) },
+                        settings: { requestNavigation(.project($0, settings: true)) },
+                        delete: { projectToDelete = $0 },
+                        createProject: { requestNavigation(.newProject) }
+                    )
+                    .frame(minWidth: 185, idealWidth: 218, maxWidth: 280)
                 }
                 detailArea
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 565, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(minWidth: BinderTheme.mainWindowMinWidth, minHeight: BinderTheme.mainWindowMinHeight)
@@ -152,6 +154,7 @@ struct MainWindowView: View {
             Button("Save") {
                 if saveDraft() { navigate(to: destination) }
             }
+            .disabled(hasExternalDiskConflict)
             Button("Discard Changes", role: .destructive) {
                 clearDraft()
                 syncSelectedSection(force: true)
@@ -159,7 +162,9 @@ struct MainWindowView: View {
             }
             Button("Keep Editing", role: .cancel) {}
         } message: { _ in
-            Text("Save your edits before leaving this section?")
+            Text(hasExternalDiskConflict
+                ? "The file changed on disk. Keep editing to resolve the conflict, or discard your edits."
+                : "Save your edits before leaving this section?")
         }
         .onAppear {
             appState.refreshAll()
@@ -169,7 +174,11 @@ struct MainWindowView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             flushDraft()
         }
+        .onChange(of: activeTab) { _, _ in focusMode = false }
         .onChange(of: appState.selectedProjectSlug) { _, _ in
+            sectionFilter = ""
+            inboxFilter = ""
+            focusMode = false
             syncSelectedSection(force: true)
         }
         .onChange(of: appState.sections) { _, _ in
@@ -197,111 +206,64 @@ struct MainWindowView: View {
         .background(BinderTheme.warningBackground)
     }
 
-    /// Fixed top bar so the sidebar toggle button stays pinned in the top-left and never jumps.
     private var topChromeBar: some View {
-        HStack(spacing: BinderTheme.spacingSM) {
+        HStack(spacing: 12) {
             Button {
-                withAnimation(.easeInOut(duration: 0.15)) {
+                if focusMode {
+                    focusMode = false
+                    showSidebar = true
+                } else {
                     showSidebar.toggle()
                 }
             } label: {
-                Image(systemName: "sidebar.left")
+                Label("Toggle Sidebar", systemImage: "sidebar.left").labelStyle(.iconOnly)
             }
-            .buttonStyle(.borderless)
-            .help("Toggle Sidebar")
+            .keyboardShortcut("s", modifiers: [.command, .control])
+            .help("Toggle Sidebar (⌃⌘S)")
 
-            Button {
-                requestNavigation(.newProject)
-            } label: {
-                Image(systemName: "plus")
-            }
-            .buttonStyle(.borderless)
-            .help("New Project")
-
-            Divider()
-                .frame(height: 16)
-                .padding(.horizontal, 4)
-
+            Divider().frame(height: 18)
             if let config = appState.selectedProjectConfig {
-                Text(config.name)
-                    .font(BinderTheme.titleFont)
-                Button {
-                    showProjectSettingsSheet = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(BinderTheme.captionFont)
-                        .foregroundStyle(BinderTheme.textSecondary)
-                }
-                .buttonStyle(.borderless)
-                .help("Project Settings")
-
-                if !config.description.isEmpty {
-                    Text("· \(config.description)")
-                        .font(BinderTheme.captionFont)
-                        .foregroundStyle(BinderTheme.textSecondary)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer()
-
-            if appState.selectedProjectSlug != nil {
-                Picker("View", selection: $activeTab) {
+                Text(config.name).font(.headline).lineLimit(1).help(config.name)
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                Menu {
                     ForEach(WorkspaceTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        Button { activeTab = tab } label: {
+                            Label(tab.rawValue, systemImage: tab.symbol)
+                        }
+                        .keyboardShortcut(tab.shortcut, modifiers: .command)
                     }
+                } label: {
+                    Label(activeTab.rawValue, systemImage: activeTab.symbol)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 370)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                if !config.description.isEmpty {
+                    Text(config.description).lineLimit(1).font(.callout)
+                        .foregroundStyle(.secondary).layoutPriority(-1).help(config.description)
+                }
+                Spacer()
+                if activeTab == .sections {
+                    Button { focusMode.toggle() } label: {
+                        Label(focusMode ? "Exit Focus" : "Focus",
+                              systemImage: focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    }
+                    .keyboardShortcut("f", modifiers: [.command, .option])
+                    .help("Toggle editor focus (⌥⌘F)")
+                }
+                Button { showProjectSettingsSheet = true } label: {
+                    Label("Project Settings", systemImage: "gearshape").labelStyle(.iconOnly)
+                }
+                .help("Project Settings")
+            } else {
+                Text("Binder").font(.headline)
+                Spacer()
+                Button("New Project…") { requestNavigation(.newProject) }
             }
         }
-        .padding(.horizontal, BinderTheme.spacingMD)
-        .padding(.vertical, BinderTheme.spacingSM)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private var sidebar: some View {
-        List(selection: Binding(
-            get: { appState.selectedProjectSlug },
-            set: { slug in
-                guard let slug, slug != appState.selectedProjectSlug else { return }
-                requestNavigation(.project(slug, settings: false))
-            }
-        )) {
-            Section("Projects") {
-                ForEach(appState.projects, id: \.slug) { project in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(project.name)
-                                .font(BinderTheme.bodyFont.weight(.medium))
-                            Text("~\(project.totalTokens) tok")
-                                .font(BinderTheme.captionFont)
-                                .foregroundStyle(BinderTheme.textSecondary)
-                        }
-                        Spacer()
-                        if project.inboxCount > 0 {
-                            Text("\(project.inboxCount)")
-                                .font(BinderTheme.badgeFont)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(BinderTheme.accent.opacity(0.18), in: Capsule())
-                        }
-                    }
-                    .tag(project.slug)
-                    .contextMenu {
-                        Button("Project Settings…") {
-                            requestNavigation(.project(project.slug, settings: true))
-                        }
-                        Divider()
-                        Button("Delete Project…", role: .destructive) {
-                            projectToDelete = project
-                        }
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -326,26 +288,42 @@ struct MainWindowView: View {
             ContentUnavailableView(
                 "No Project Selected",
                 systemImage: "folder",
-                description: Text("Create a project with the + button to start collecting clips and sections.")
+                description: Text("Choose New Project to start collecting clips and sections.")
             )
+        }
+    }
+
+    private var filteredClips: [Clip] {
+        let term = inboxFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return appState.inboxClips }
+        return appState.inboxClips.filter { clip in
+            [clip.sourceApp, clip.sourceTitle, clip.note, clip.file, clip.body]
+                .contains { $0?.localizedStandardContains(term) == true }
         }
     }
 
     private func inboxSortView(projectSlug: String) -> some View {
         HSplitView {
             VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
-                Text("Inbox (\(appState.inboxClips.count))")
-                    .font(BinderTheme.titleFont)
-                    .padding([.top, .horizontal], BinderTheme.spacingMD)
+                HStack {
+                    Text("Inbox").font(.title2.weight(.semibold))
+                    Spacer()
+                    WorkspaceFilter(prompt: "Filter clips", text: $inboxFilter)
+                        .frame(maxWidth: 240)
+                }
+                .padding([.top, .horizontal], BinderTheme.spacingMD)
 
+                let matches = filteredClips
                 if appState.inboxClips.isEmpty {
                     ContentUnavailableView(
                         "Inbox Empty",
                         systemImage: "tray",
                         description: Text("Press \(appState.hotKeyManager.combo(for: .captureSelection).displayString) in any app to clip text, images, or files here.")
                     )
+                } else if matches.isEmpty {
+                    ContentUnavailableView.search(text: inboxFilter)
                 } else {
-                    List(appState.inboxClips, id: \.id) { clip in
+                    List(matches, id: \.id) { clip in
                         VStack(alignment: .leading, spacing: BinderTheme.spacingXS) {
                             HStack {
                                 Image(systemName: clip.kind == .file ? "doc.fill" : "text.alignleft")
@@ -399,7 +377,7 @@ struct MainWindowView: View {
             .frame(minWidth: 320)
 
             VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
-                Text("Drop onto a Section to File")
+                Text("Drag clips here to file")
                     .font(BinderTheme.titleFont)
                     .padding([.top, .horizontal], BinderTheme.spacingMD)
 
@@ -445,71 +423,93 @@ struct MainWindowView: View {
         }
     }
 
-    private func sectionsEditorView(projectSlug: String) -> some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Sections")
-                        .font(BinderTheme.captionFont.weight(.semibold))
-                        .foregroundStyle(BinderTheme.textSecondary)
-                    Spacer()
-                    Button {
-                        showNewSectionSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Add Section")
+    private var filteredSections: [SectionContent] {
+        let term = sectionFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty ? appState.sections : appState.sections.filter {
+            $0.title.localizedStandardContains(term) || $0.slug.localizedStandardContains(term)
+        }
+    }
+
+    private func sectionNavigator(projectSlug: String) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Sections")
+                    .font(BinderTheme.captionFont.weight(.semibold))
+                    .foregroundStyle(BinderTheme.textSecondary)
+                Spacer()
+                Button {
+                    showNewSectionSheet = true
+                } label: {
+                    Image(systemName: "plus")
                 }
-                .padding(.horizontal, BinderTheme.spacingMD)
-                .padding(.vertical, BinderTheme.spacingSM)
+                .buttonStyle(.borderless)
+                .help("Add Section")
+            }
+            .padding(.horizontal, BinderTheme.spacingMD)
+            .padding(.vertical, BinderTheme.spacingSM)
 
-                Divider()
+            WorkspaceFilter(prompt: "Filter sections", text: $sectionFilter)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            Divider()
 
-                List(appState.sections, id: \.slug, selection: Binding(
-                    get: { selectedSectionSlug },
-                    set: { nextSlug in
-                        guard let nextSlug, nextSlug != selectedSectionSlug else { return }
-                        requestNavigation(.section(nextSlug))
+            List(filteredSections, id: \.slug, selection: Binding(
+                get: { selectedSectionSlug },
+                set: { nextSlug in
+                    guard let nextSlug, nextSlug != selectedSectionSlug else { return }
+                    requestNavigation(.section(nextSlug))
+                }
+            )) { section in
+                HStack(spacing: 8) {
+                    Image(systemName: section.style == .log ? "list.bullet.rectangle" : "doc.text")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(section.title).lineLimit(1).fontWeight(.medium)
+                        Text("~\(section.estimatedTokens.formatted()) tokens")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                )) { section in
-                    HStack {
-                        Text(section.title)
-                            .font(BinderTheme.bodyFont)
-                        if section.style == .log {
-                            Text("log")
-                                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                .foregroundStyle(BinderTheme.textSecondary)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(BinderTheme.surfaceSecondary, in: Capsule())
-                        }
-                        Spacer()
-                        Text("~\(section.estimatedTokens)")
-                            .font(BinderTheme.badgeFont)
-                            .foregroundStyle(BinderTheme.textSecondary)
+                    Spacer(minLength: 0)
+                    if section.slug == selectedSectionSlug && isDraftDirty {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 7))
+                            .accessibilityLabel("Unsaved changes")
                     }
-                    .tag(section.slug)
-                    .contextMenu {
-                        Button("Rename…") {
-                            sectionToRename = section
-                        }
-                        Divider()
-                        Button("Move Up") {
-                            appState.moveSection(project: projectSlug, section: section.slug, offset: -1)
-                        }
-                        Button("Move Down") {
-                            appState.moveSection(project: projectSlug, section: section.slug, offset: 1)
-                        }
-                        Divider()
-                        Button("Delete…", role: .destructive) {
-                            sectionToDelete = section
-                        }
+                }
+                .help(section.title)
+                .padding(.vertical, 5)
+                .tag(section.slug)
+                .contextMenu {
+                    Button("Rename…") {
+                        sectionToRename = section
+                    }
+                    Divider()
+                    Button("Move Up") {
+                        appState.moveSection(project: projectSlug, section: section.slug, offset: -1)
+                    }
+                    Button("Move Down") {
+                        appState.moveSection(project: projectSlug, section: section.slug, offset: 1)
+                    }
+                    Divider()
+                    Button("Delete…", role: .destructive) {
+                        sectionToDelete = section
                     }
                 }
             }
-            .frame(minWidth: 190, maxWidth: 250)
+            .listStyle(.inset)
+            .overlay {
+                if filteredSections.isEmpty && !sectionFilter.isEmpty {
+                    Text("No matching sections").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(minWidth: 170, idealWidth: 200, maxWidth: 260)
+    }
 
+    private func sectionsEditorView(projectSlug: String) -> some View {
+        HSplitView {
+            if !focusMode {
+                sectionNavigator(projectSlug: projectSlug)
+            }
             if let section = appState.sections.first(where: { $0.slug == selectedSectionSlug }) {
                 VStack(spacing: 0) {
                     if recoveredDraft {
@@ -545,57 +545,25 @@ struct MainWindowView: View {
                         Divider()
                     }
 
-                    HStack {
-                        Text(section.title)
-                            .font(BinderTheme.titleFont)
-                        Text("· ~\(appState.store.estimator.estimate(draftMarkdown)) tok")
-                            .font(BinderTheme.badgeFont)
-                            .foregroundStyle(BinderTheme.textSecondary)
-                        if isDraftDirty {
-                            Text("· Unsaved")
-                                .font(BinderTheme.captionFont)
-                                .foregroundStyle(BinderTheme.warningText)
-                        }
-                        Spacer()
-                        Toggle("Preview", isOn: $showPreview)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                        Button("Save") {
-                            _ = saveDraft()
-                        }
-                        .keyboardShortcut("s", modifiers: .command)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!isDraftDirty)
-                    }
-                    .padding(BinderTheme.spacingMD)
-
-                    Divider()
-
-                    if showPreview {
-                        SectionMarkdownPreview(
-                            markdown: draftMarkdown,
-                            projectURL: appState.store.projectURL(for: projectSlug)
-                        )
-                    } else {
-                        TextEditor(text: Binding(
-                            get: { draftMarkdown },
-                            set: { text in
-                                draftMarkdown = text
-                                draftWrite?.cancel()
-                                draftWrite = Task { @MainActor in
-                                    do { try await Task.sleep(for: .milliseconds(300)) }
-                                    catch { return }
-                                    persistDraft()
-                                }
-                            }
-                        ))
-                            .font(BinderTheme.monoFont)
-                            .padding(BinderTheme.spacingSM)
-                    }
+                    SectionWorkspace(
+                        section: section,
+                        projectURL: appState.store.projectURL(for: projectSlug),
+                        estimator: appState.store.estimator,
+                        dirty: isDraftDirty,
+                        conflict: hasExternalDiskConflict,
+                        mode: $editorMode,
+                        markdown: Binding(get: { draftMarkdown }, set: editDraft),
+                        save: { _ = saveDraft() }
+                    )
                 }
             } else {
-                ContentUnavailableView("Select a section", systemImage: "doc.text")
+                ContentUnavailableView {
+                    Label("No section selected", systemImage: "doc.text")
+                } description: {
+                    Text("Create a section to start writing.")
+                } actions: {
+                    Button("Add Section…") { showNewSectionSheet = true }
+                }
             }
         }
     }
@@ -789,6 +757,16 @@ struct MainWindowView: View {
         }
     }
 
+    private func editDraft(_ text: String) {
+        draftMarkdown = text
+        draftWrite?.cancel()
+        draftWrite = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(300)) }
+            catch { return }
+            persistDraft()
+        }
+    }
+
     private func saveDraft() -> Bool {
         guard let project = appState.selectedProjectSlug,
               let section = selectedSectionSlug,
@@ -896,7 +874,7 @@ struct MainWindowView: View {
 
 /// Renders block-level markdown (# headings, > quotes, - bullets, inline bold/code)
 /// alongside inline `![alt](../files/...)` images and clickable file attachments.
-private struct SectionMarkdownPreview: View {
+struct SectionMarkdownPreview: View {
     let markdown: String
     let projectURL: URL
 
@@ -979,7 +957,7 @@ private struct SectionMarkdownPreview: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
+            LazyVStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
                 ForEach(blocks) { block in
                     switch block {
                     case .heading(_, let level, let text):

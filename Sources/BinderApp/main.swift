@@ -126,14 +126,18 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let screen = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1120, height: 760)
+        let width = max(BinderTheme.mainWindowMinWidth, min(1120, screen.width - 40))
+        let height = max(BinderTheme.mainWindowMinHeight, min(720, screen.height - 80))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 620),
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Binder"
         window.center()
+        window.setFrameAutosaveName("BinderWorkspace")
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: MainWindowView(appState: appState))
         self.mainWindow = window

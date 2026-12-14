@@ -61,3 +61,17 @@ Set `repo: ~/path/to/your-repo` in a project's `project.yaml` and `binder-mcp` w
 The editor keeps unsaved section drafts as local JSON under `~/Binder/.binder/drafts/` after 300 ms of inactivity. Reopen the same project and section to recover edits. Saving, discarding or reloading from disk removes the recovery copy. Drafts are plaintext and may contain sensitive content. Keep `.binder/` excluded from version control.
 
 Context pack budgets apply to the estimated token count of the complete Markdown response. When space is limited, Binder shortens the manifest or replaces it with a summary. Extremely small budgets may return only a short message or empty output. Model tokenizers can produce different counts.
+
+## Workspace
+
+Use the sidebar or the workspace menu next to the project name. In Sections, drag the dividers to resize the project list, section list and editor. The pencil, split rectangle and eye switch between editing, live split preview and reading. Split preview stacks vertically when the editor is narrower than 640 points.
+
+| Shortcut | Action |
+| --- | --- |
+| ⌘1 through ⌘5 | Inbox, Sections, Files, Proposals, History |
+| ⌃⌘S | Toggle the project sidebar |
+| ⌥⌘F | Toggle Focus in Sections |
+| ⌘S | Save the edited section |
+| ⇧⌘N | Create a project with the sidebar visible |
+
+Inbox filtering matches clip text, notes, filenames, titles and source apps. The editor status bar counts whitespace-separated words and estimates tokens locally.
