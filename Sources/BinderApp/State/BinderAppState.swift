@@ -21,7 +21,8 @@ final class BinderAppState {
     var inboxClips: [Clip] = []
     var sections: [SectionContent] = []
     var projectFiles: [URL] = []
-    var historyCommits: [GitCommit] = []
+    private(set) var historyRevision = 0
+    var historyCommits: [GitCommit]?
 
     var quietMode: Bool = false
     var alwaysShowSectionPicker: Bool {
@@ -207,13 +208,13 @@ final class BinderAppState {
             inboxClips = []
             sections = []
             projectFiles = []
-            historyCommits = []
+            historyCommits = nil
             return
         }
         do {
             let config = try store.loadProjectConfig(slug: slug)
             let inbox = try store.listInbox(project: slug)
-            let map = try store.readAllSections(project: slug)
+            let map = try store.readAllSections(project: slug, config: config)
             let loadedSections = config.sections.compactMap { map[$0.slug] }
             let files: [URL]
             let filesDir = store.filesURL(for: slug)
@@ -235,9 +236,24 @@ final class BinderAppState {
             inboxClips = inbox
             sections = loadedSections
             projectFiles = files
-            historyCommits = []
-            historyCommits = try git.log(projectSlug: slug, limit: 50)
+            historyCommits = nil
+            historyRevision += 1
         } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func loadHistory(project slug: String, revision: Int) async {
+        let repository = git
+        do {
+            let commits = try await Task.detached(priority: .utility) {
+                try repository.log(projectSlug: slug, limit: 50)
+            }.value
+            guard !Task.isCancelled, revision == historyRevision, slug == selectedProjectSlug else { return }
+            historyCommits = commits
+        } catch {
+            guard !Task.isCancelled, revision == historyRevision, slug == selectedProjectSlug else { return }
+            historyCommits = []
             lastError = error.localizedDescription
         }
     }

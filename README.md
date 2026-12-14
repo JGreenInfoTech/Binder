@@ -55,3 +55,9 @@ claude mcp add --transport stdio binder -- ~/.local/bin/binder-mcp
 ```
 
 Set `repo: ~/path/to/your-repo` in a project's `project.yaml` and `binder-mcp` will automatically select that project whenever an agent runs inside that repo (or pass `--project <slug>` to override).
+
+## Recovery and context limits
+
+The editor keeps unsaved section drafts as local JSON under `~/Binder/.binder/drafts/` after 300 ms of inactivity. Reopen the same project and section to recover edits. Saving, discarding or reloading from disk removes the recovery copy. Drafts are plaintext and may contain sensitive content. Keep `.binder/` excluded from version control.
+
+Context pack budgets apply to the estimated token count of the complete Markdown response. When space is limited, Binder shortens the manifest or replaces it with a summary. Extremely small budgets may return only a short message or empty output. Model tokenizers can produce different counts.

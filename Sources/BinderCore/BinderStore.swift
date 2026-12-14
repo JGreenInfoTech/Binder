@@ -175,7 +175,7 @@ public final class BinderStore: Sendable {
         return try slugs.map { slug in
             let config = try loadProjectConfig(slug: slug)
             let inbox = try listInbox(project: slug)
-            let sections = try readAllSections(project: slug)
+            let sections = try readAllSections(project: slug, config: config)
             let sectionTokens = sections.values.reduce(0) { $0 + $1.estimatedTokens }
             let inboxTokens = inbox.reduce(0) { $0 + $1.tokens }
             return ProjectSummary(
@@ -447,6 +447,12 @@ public final class BinderStore: Sendable {
         guard let def = config.sections.first(where: { $0.slug == sectionSlug }) else {
             throw BinderError.sectionNotFound(project: slug, section: sectionSlug)
         }
+        return try readSectionFile(project: slug, definition: def)
+    }
+
+    private func readSectionFile(project slug: String, definition def: SectionDefinition) throws -> SectionContent {
+        let sectionSlug = def.slug
+        try BinderUtilities.validateIdentifier(sectionSlug, kind: "section")
         let url = sectionFileURL(project: slug, section: sectionSlug)
         let content: String
         if FileManager.default.fileExists(atPath: url.path) {
@@ -464,10 +470,14 @@ public final class BinderStore: Sendable {
     }
 
     public func readAllSections(project slug: String) throws -> [String: SectionContent] {
-        let config = try loadProjectConfig(slug: slug)
+        try readAllSections(project: slug, config: loadProjectConfig(slug: slug))
+    }
+
+    package func readAllSections(project slug: String, config: ProjectConfig) throws -> [String: SectionContent] {
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
         var map: [String: SectionContent] = [:]
         for def in config.sections {
-            map[def.slug] = try readSection(project: slug, section: def.slug)
+            map[def.slug] = try readSectionFile(project: slug, definition: def)
         }
         return map
     }
@@ -586,7 +596,7 @@ public final class BinderStore: Sendable {
         builtAt: Date = Date()
     ) throws -> ContextPack {
         let config = try loadProjectConfig(slug: slug)
-        let sections = try readAllSections(project: slug)
+        let sections = try readAllSections(project: slug, config: config)
         let builder = ContextPackBuilder(estimator: estimator)
         return builder.build(
             projectSlug: slug,

@@ -8,6 +8,9 @@ struct MainWindowView: View {
     @State private var showSidebar: Bool = true
     @State private var activeTab: WorkspaceTab = .inbox
     @State private var selectedSectionSlug: String?
+    @State private var draftFile: DraftFile?
+    @State private var draftWrite: Task<Void, Never>?
+    @State private var recoveredDraft = false
     @State private var draftMarkdown: String = ""
     @State private var lastLoadedContent: String = ""
     @State private var lastLoadedVersion: String?
@@ -150,6 +153,7 @@ struct MainWindowView: View {
                 if saveDraft() { navigate(to: destination) }
             }
             Button("Discard Changes", role: .destructive) {
+                clearDraft()
                 syncSelectedSection(force: true)
                 navigate(to: destination)
             }
@@ -159,7 +163,11 @@ struct MainWindowView: View {
         }
         .onAppear {
             appState.refreshAll()
-            syncSelectedSection(force: true)
+            syncSelectedSection(force: draftFile == nil)
+        }
+        .onDisappear { flushDraft() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            flushDraft()
         }
         .onChange(of: appState.selectedProjectSlug) { _, _ in
             syncSelectedSection(force: true)
@@ -310,6 +318,9 @@ struct MainWindowView: View {
                 proposalsListView(projectSlug: slug)
             case .history:
                 historyView
+                    .task(id: appState.historyRevision) {
+                        await appState.loadHistory(project: slug, revision: appState.historyRevision)
+                    }
             }
         } else {
             ContentUnavailableView(
@@ -501,6 +512,11 @@ struct MainWindowView: View {
 
             if let section = appState.sections.first(where: { $0.slug == selectedSectionSlug }) {
                 VStack(spacing: 0) {
+                    if recoveredDraft {
+                        Label("Recovered unsaved edits", systemImage: "arrow.counterclockwise")
+                            .font(BinderTheme.captionFont)
+                            .padding(.top, BinderTheme.spacingSM)
+                    }
                     if hasExternalDiskConflict {
                         HStack(spacing: BinderTheme.spacingSM) {
                             Image(systemName: "arrow.triangle.2.circlepath")
@@ -509,6 +525,7 @@ struct MainWindowView: View {
                                 .font(BinderTheme.captionFont)
                             Spacer()
                             Button("Reload from Disk") {
+                                clearDraft()
                                 draftMarkdown = section.content
                                 lastLoadedContent = section.content
                                 lastLoadedVersion = section.baseVersion
@@ -518,6 +535,7 @@ struct MainWindowView: View {
                             Button("Keep Mine") {
                                 lastLoadedVersion = section.baseVersion
                                 hasExternalDiskConflict = false
+                                flushDraft()
                             }
                             .controlSize(.small)
                         }
@@ -560,7 +578,18 @@ struct MainWindowView: View {
                             projectURL: appState.store.projectURL(for: projectSlug)
                         )
                     } else {
-                        TextEditor(text: $draftMarkdown)
+                        TextEditor(text: Binding(
+                            get: { draftMarkdown },
+                            set: { text in
+                                draftMarkdown = text
+                                draftWrite?.cancel()
+                                draftWrite = Task { @MainActor in
+                                    do { try await Task.sleep(for: .milliseconds(300)) }
+                                    catch { return }
+                                    persistDraft()
+                                }
+                            }
+                        ))
                             .font(BinderTheme.monoFont)
                             .padding(BinderTheme.spacingSM)
                     }
@@ -705,10 +734,12 @@ struct MainWindowView: View {
 
     private var historyView: some View {
         Group {
-            if appState.historyCommits.isEmpty {
+            if appState.historyCommits == nil {
+                ProgressView("Loading history…")
+            } else if appState.historyCommits?.isEmpty == true {
                 ContentUnavailableView("No History Yet", systemImage: "clock")
             } else {
-                List(appState.historyCommits, id: \.hash) { commit in
+                List(appState.historyCommits ?? [], id: \.hash) { commit in
                     HStack(spacing: BinderTheme.spacingMD) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(commit.subject)
@@ -765,14 +796,37 @@ struct MainWindowView: View {
               let savedVersion = appState.saveSection(
                 project: project, section: section, baseVersion: version, content: draftMarkdown
               ) else { return false }
+        clearDraft()
         lastLoadedVersion = savedVersion
         lastLoadedContent = draftMarkdown
         hasExternalDiskConflict = false
         return true
     }
 
+    private func clearDraft() {
+        draftWrite?.cancel()
+        recoveredDraft = false
+        do { try draftFile?.write(nil) }
+        catch { appState.lastError = "Could not remove recovery copy. " + error.localizedDescription }
+    }
+
+    private func flushDraft() {
+        draftWrite?.cancel()
+        persistDraft()
+    }
+
+    private func persistDraft() {
+        guard let version = lastLoadedVersion else { return }
+        guard isDraftDirty else { clearDraft(); return }
+        do { try draftFile?.write(SectionDraft(baseVersion: version, content: draftMarkdown)) }
+        catch { appState.lastError = "Could not save recovery copy. " + error.localizedDescription }
+    }
+
     private func syncSelectedSection(force: Bool) {
         guard !appState.sections.isEmpty else {
+            if isDraftDirty { flushDraft() }
+            draftFile = nil
+            recoveredDraft = false
             selectedSectionSlug = nil
             draftMarkdown = ""
             lastLoadedContent = ""
@@ -784,11 +838,32 @@ struct MainWindowView: View {
             selectedSectionSlug = appState.sections.first?.slug
         }
         guard let current = appState.sections.first(where: { $0.slug == selectedSectionSlug }) else { return }
-        if force {
+        guard let project = appState.selectedProjectSlug else { return }
+        let file = DraftFile(directory: appState.store.binderMetaURL.appendingPathComponent("drafts"),
+                             project: project, section: current.slug)
+        if force || file != draftFile {
+            if isDraftDirty && file != draftFile { flushDraft() }
+            draftWrite?.cancel()
+            draftFile = file
+            recoveredDraft = false
             draftMarkdown = current.content
             lastLoadedContent = current.content
             lastLoadedVersion = current.baseVersion
             hasExternalDiskConflict = false
+            do {
+                if let copy = try file.read() {
+                    if copy.content == current.content {
+                        clearDraft()
+                    } else {
+                        draftMarkdown = copy.content
+                        lastLoadedVersion = copy.baseVersion
+                        hasExternalDiskConflict = copy.baseVersion != current.baseVersion
+                        recoveredDraft = true
+                    }
+                }
+            } catch {
+                appState.lastError = "Could not recover draft. " + error.localizedDescription
+            }
         } else if lastLoadedVersion != current.baseVersion {
             if !isDraftDirty {
                 draftMarkdown = current.content
