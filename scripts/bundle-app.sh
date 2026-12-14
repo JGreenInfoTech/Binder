@@ -13,6 +13,14 @@ swift build -c release --product binder-mcp
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
 
+# Preserve the previous bundle if SwiftPM did not produce both executables.
+for product in BinderApp binder-mcp; do
+    if [[ ! -f "$BIN_DIR/$product" || ! -x "$BIN_DIR/$product" ]]; then
+        echo "Missing release executable: $BIN_DIR/$product" >&2
+        exit 1
+    fi
+done
+
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
