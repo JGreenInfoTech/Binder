@@ -182,7 +182,10 @@ final class BinderAppState {
         do {
             projects = try store.listProjects()
             if selectedProjectSlug == nil || !projects.contains(where: { $0.slug == selectedProjectSlug }) {
-                selectedProjectSlug = orderedProjectsForPicker.first?.slug
+                selectedProjectSlug = nil
+                loadProject(nil)
+                loadProject(orderedProjectsForPicker.first?.slug)
+                return
             }
             refreshSelectedProject()
         } catch {
@@ -191,12 +194,15 @@ final class BinderAppState {
     }
 
     func selectProject(_ slug: String) {
-        selectedProjectSlug = slug
-        refreshSelectedProject()
+        loadProject(slug)
     }
 
     func refreshSelectedProject() {
-        guard let slug = selectedProjectSlug else {
+        loadProject(selectedProjectSlug)
+    }
+
+    private func loadProject(_ requestedSlug: String?) {
+        guard let slug = requestedSlug else {
             selectedProjectConfig = nil
             inboxClips = []
             sections = []
@@ -206,24 +212,30 @@ final class BinderAppState {
         }
         do {
             let config = try store.loadProjectConfig(slug: slug)
-            selectedProjectConfig = config
-            inboxClips = try store.listInbox(project: slug)
+            let inbox = try store.listInbox(project: slug)
             let map = try store.readAllSections(project: slug)
-            sections = config.sections.compactMap { map[$0.slug] }
+            let loadedSections = config.sections.compactMap { map[$0.slug] }
+            let files: [URL]
             let filesDir = store.filesURL(for: slug)
             if let urls = try? FileManager.default.contentsOfDirectory(
                 at: filesDir,
                 includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) {
-                projectFiles = urls.sorted { lhs, rhs in
+                files = urls.sorted { lhs, rhs in
                     let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                     let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                     return d1 > d2
                 }
             } else {
-                projectFiles = []
+                files = []
             }
+            selectedProjectSlug = slug
+            selectedProjectConfig = config
+            inboxClips = inbox
+            sections = loadedSections
+            projectFiles = files
+            historyCommits = []
             historyCommits = try git.log(projectSlug: slug, limit: 50)
         } catch {
             lastError = error.localizedDescription
@@ -317,7 +329,7 @@ final class BinderAppState {
             externalEditWatcher.refreshBaseline()
             reindexProjectInBackground(slug)
             markProjectUsed(slug)
-            selectedProjectSlug = slug
+            selectProject(slug)
             refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -335,73 +347,72 @@ final class BinderAppState {
         }
     }
 
+    // Only failures before the clip exists are safe to retry as a new capture.
+    enum CaptureOutcome {
+        case saved
+        case savedWithWarning(String)
+    }
+
     func captureText(
-        project slug: String,
-        text: String,
-        sourceApp: String?,
-        sourceTitle: String?,
-        note: String?,
-        fileIntoSection sectionSlug: String? = nil
-    ) {
-        do {
-            let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let (clip, path) = try store.addTextClip(
-                project: slug,
-                text: text,
-                sourceApp: sourceApp,
-                sourceTitle: sourceTitle,
-                note: (cleanNote?.isEmpty ?? true) ? nil : cleanNote
-            )
-            if let sectionSlug {
-                let touched = try store.fileClip(project: slug, clipID: clip.id, intoSection: sectionSlug)
-                _ = try git.commit(paths: touched, actor: "user", reason: "Capture and file clip \(clip.id) into \(sectionSlug)")
-                externalEditWatcher.refreshBaseline()
-            } else {
-                commitScheduler.enqueue(project: slug, paths: [path])
-            }
-            reindexProjectInBackground(slug)
-            countClipPreciselyIfEnabled(project: slug, clip: clip)
-            markProjectUsed(slug)
-            refreshAll()
-        } catch {
-            lastError = error.localizedDescription
-        }
+        project slug: String, text: String, sourceApp: String?, sourceTitle: String?,
+        note: String?, fileIntoSection sectionSlug: String? = nil
+    ) throws -> CaptureOutcome {
+        let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (clip, path) = try store.addTextClip(
+            project: slug, text: text, sourceApp: sourceApp, sourceTitle: sourceTitle,
+            note: (cleanNote?.isEmpty ?? true) ? nil : cleanNote
+        )
+        return finishCapture(clip, project: slug, paths: [path], section: sectionSlug)
     }
 
-    func captureFile(project slug: String, fileURL: URL, note: String? = nil, fileIntoSection sectionSlug: String? = nil) {
-        do {
-            let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let (clip, touched) = try store.addFileClip(
-                project: slug,
-                sourceFileURL: fileURL,
-                note: (cleanNote?.isEmpty ?? true) ? nil : cleanNote
-            )
-            if let sectionSlug {
-                let fileTouched = try store.fileClip(project: slug, clipID: clip.id, intoSection: sectionSlug)
-                let allPaths = Array(Set(touched + fileTouched))
-                _ = try git.commit(paths: allPaths, actor: "user", reason: "Capture and file \(fileURL.lastPathComponent) into \(sectionSlug)")
-                externalEditWatcher.refreshBaseline()
-            } else {
-                commitScheduler.enqueue(project: slug, paths: touched)
-            }
-            reindexProjectInBackground(slug)
-            countClipPreciselyIfEnabled(project: slug, clip: clip)
-            markProjectUsed(slug)
-            refreshAll()
-        } catch {
-            lastError = error.localizedDescription
-        }
+    func captureFile(
+        project slug: String, fileURL: URL, note: String? = nil, fileIntoSection sectionSlug: String? = nil
+    ) throws -> CaptureOutcome {
+        let cleanNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (clip, paths) = try store.addFileClip(
+            project: slug, sourceFileURL: fileURL,
+            note: (cleanNote?.isEmpty ?? true) ? nil : cleanNote
+        )
+        return finishCapture(clip, project: slug, paths: paths, section: sectionSlug)
     }
 
-    func captureImageData(project slug: String, pngData: Data, note: String? = nil, fileIntoSection sectionSlug: String? = nil) {
+    func captureImageData(
+        project slug: String, pngData: Data, note: String? = nil, fileIntoSection sectionSlug: String? = nil
+    ) throws -> CaptureOutcome {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipboard-\(BinderUtilities.generateShortID()).png")
+        try pngData.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        return try captureFile(project: slug, fileURL: tempURL, note: note, fileIntoSection: sectionSlug)
+    }
+
+    private func finishCapture(
+        _ clip: Clip, project slug: String, paths: [String], section: String?
+    ) -> CaptureOutcome {
+        defer {
+            reindexProjectInBackground(slug)
+            countClipPreciselyIfEnabled(project: slug, clip: clip)
+            markProjectUsed(slug)
+            refreshAll()
+        }
+        guard let section else {
+            commitScheduler.enqueue(project: slug, paths: paths)
+            return .saved
+        }
+        let filedPaths: [String]
         do {
-            try pngData.write(to: tempURL)
-            defer { try? FileManager.default.removeItem(at: tempURL) }
-            captureFile(project: slug, fileURL: tempURL, note: note, fileIntoSection: sectionSlug)
+            filedPaths = try store.fileClip(project: slug, clipID: clip.id, intoSection: section)
         } catch {
-            lastError = error.localizedDescription
+            commitScheduler.enqueue(project: slug, paths: paths)
+            return .savedWithWarning("Clip saved. Check the inbox and \(section) before filing again. \(error.localizedDescription)")
+        }
+        do {
+            _ = try git.commit(paths: Array(Set(paths + filedPaths)), actor: "user",
+                               reason: "Capture and file clip \(clip.id) into \(section)")
+            externalEditWatcher.refreshBaseline()
+            return .saved
+        } catch {
+            return .savedWithWarning("Clip filed locally. Git could not record it. \(error.localizedDescription)")
         }
     }
 

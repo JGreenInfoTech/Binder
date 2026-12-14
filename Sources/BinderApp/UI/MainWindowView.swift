@@ -12,7 +12,13 @@ struct MainWindowView: View {
     @State private var lastLoadedContent: String = ""
     @State private var lastLoadedVersion: String?
     @State private var hasExternalDiskConflict: Bool = false
-    @State private var pendingSectionSwitchSlug: String?
+    private enum Destination {
+        case section(String)
+        case project(String, settings: Bool)
+        case newProject
+    }
+
+    @State private var pendingDestination: Destination?
     @State private var showPreview: Bool = false
     @State private var showNewProjectSheet: Bool = false
     @State private var showProjectSettingsSheet: Bool = false
@@ -135,22 +141,21 @@ struct MainWindowView: View {
         .alert(
             "Unsaved Changes",
             isPresented: Binding(
-                get: { pendingSectionSwitchSlug != nil },
-                set: { if !$0 { pendingSectionSwitchSlug = nil } }
-            )
-        ) {
+                get: { pendingDestination != nil },
+                set: { if !$0 { pendingDestination = nil } }
+            ),
+            presenting: pendingDestination
+        ) { destination in
+            Button("Save") {
+                if saveDraft() { navigate(to: destination) }
+            }
             Button("Discard Changes", role: .destructive) {
-                if let next = pendingSectionSwitchSlug {
-                    selectedSectionSlug = next
-                    syncSelectedSection(force: true)
-                }
-                pendingSectionSwitchSlug = nil
+                syncSelectedSection(force: true)
+                navigate(to: destination)
             }
-            Button("Keep Editing", role: .cancel) {
-                pendingSectionSwitchSlug = nil
-            }
-        } message: {
-            Text("You have unsaved edits in this section. Discard them and switch sections?")
+            Button("Keep Editing", role: .cancel) {}
+        } message: { _ in
+            Text("Save your edits before leaving this section?")
         }
         .onAppear {
             appState.refreshAll()
@@ -198,7 +203,7 @@ struct MainWindowView: View {
             .help("Toggle Sidebar")
 
             Button {
-                showNewProjectSheet = true
+                requestNavigation(.newProject)
             } label: {
                 Image(systemName: "plus")
             }
@@ -251,7 +256,10 @@ struct MainWindowView: View {
     private var sidebar: some View {
         List(selection: Binding(
             get: { appState.selectedProjectSlug },
-            set: { if let slug = $0 { appState.selectProject(slug) } }
+            set: { slug in
+                guard let slug, slug != appState.selectedProjectSlug else { return }
+                requestNavigation(.project(slug, settings: false))
+            }
         )) {
             Section("Projects") {
                 ForEach(appState.projects, id: \.slug) { project in
@@ -275,8 +283,7 @@ struct MainWindowView: View {
                     .tag(project.slug)
                     .contextMenu {
                         Button("Project Settings…") {
-                            appState.selectProject(project.slug)
-                            showProjectSettingsSheet = true
+                            requestNavigation(.project(project.slug, settings: true))
                         }
                         Divider()
                         Button("Delete Project…", role: .destructive) {
@@ -451,13 +458,8 @@ struct MainWindowView: View {
                 List(appState.sections, id: \.slug, selection: Binding(
                     get: { selectedSectionSlug },
                     set: { nextSlug in
-                        guard nextSlug != selectedSectionSlug else { return }
-                        if isDraftDirty {
-                            pendingSectionSwitchSlug = nextSlug
-                        } else {
-                            selectedSectionSlug = nextSlug
-                            syncSelectedSection(force: true)
-                        }
+                        guard let nextSlug, nextSlug != selectedSectionSlug else { return }
+                        requestNavigation(.section(nextSlug))
                     }
                 )) { section in
                     HStack {
@@ -541,16 +543,9 @@ struct MainWindowView: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                         Button("Save") {
-                            guard let savedVersion = appState.saveSection(
-                                project: projectSlug,
-                                section: section.slug,
-                                baseVersion: lastLoadedVersion ?? section.baseVersion,
-                                content: draftMarkdown
-                            ) else { return }
-                            lastLoadedVersion = savedVersion
-                            lastLoadedContent = draftMarkdown
-                            hasExternalDiskConflict = false
+                            _ = saveDraft()
                         }
+                        .keyboardShortcut("s", modifiers: .command)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(!isDraftDirty)
@@ -738,6 +733,42 @@ struct MainWindowView: View {
                 }
             }
         }
+    }
+
+    private func requestNavigation(_ destination: Destination) {
+        if case .project(let slug, true) = destination, slug == appState.selectedProjectSlug {
+            showProjectSettingsSheet = true
+        } else if isDraftDirty {
+            pendingDestination = destination
+        } else {
+            navigate(to: destination)
+        }
+    }
+
+    private func navigate(to destination: Destination) {
+        switch destination {
+        case .section(let slug):
+            selectedSectionSlug = slug
+            syncSelectedSection(force: true)
+        case .project(let slug, let settings):
+            appState.selectProject(slug)
+            showProjectSettingsSheet = settings && appState.selectedProjectSlug == slug
+        case .newProject:
+            showNewProjectSheet = true
+        }
+    }
+
+    private func saveDraft() -> Bool {
+        guard let project = appState.selectedProjectSlug,
+              let section = selectedSectionSlug,
+              let version = lastLoadedVersion,
+              let savedVersion = appState.saveSection(
+                project: project, section: section, baseVersion: version, content: draftMarkdown
+              ) else { return false }
+        lastLoadedVersion = savedVersion
+        lastLoadedContent = draftMarkdown
+        hasExternalDiskConflict = false
+        return true
     }
 
     private func syncSelectedSection(force: Bool) {

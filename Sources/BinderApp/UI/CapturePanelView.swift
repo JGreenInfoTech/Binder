@@ -6,6 +6,8 @@ struct CapturePanelView: View {
     let appState: BinderAppState
     let onDismiss: () -> Void
 
+    @State private var captureError: String?
+    @State private var savedWarning: String?
     @State private var text: String
     @State private var sourceApp: String?
     @State private var sourceTitle: String?
@@ -108,6 +110,12 @@ struct CapturePanelView: View {
 
             noteField
 
+            if let captureError {
+                Text(captureError)
+                    .font(BinderTheme.captionFont)
+                    .foregroundStyle(BinderTheme.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             footerHints
         }
         .padding(BinderTheme.spacingLG)
@@ -117,6 +125,14 @@ struct CapturePanelView: View {
             RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusLG)
                 .stroke(isDropTargeted ? BinderTheme.accent : BinderTheme.surfaceBorder, lineWidth: isDropTargeted ? 2 : 1)
         )
+        .alert("Clip saved", isPresented: Binding(
+            get: { savedWarning != nil },
+            set: { if !$0 { savedWarning = nil } }
+        )) {
+            Button("Done") { onDismiss() }
+        } message: {
+            Text(savedWarning ?? "")
+        }
         .onAppear {
             focusedField = .projectFilter
             if selectedSectionSlug == nil {
@@ -354,53 +370,40 @@ struct CapturePanelView: View {
     }
 
     private func submitToInbox() {
-        guard let slug = activeProjectSlug, hasPayload else { return }
-        if let imgData = attachedImageData {
-            appState.captureImageData(project: slug, pngData: imgData, note: note, fileIntoSection: nil)
-            onDismiss()
-            return
-        }
-        if let fileURL = attachedFileURL {
-            appState.captureFile(project: slug, fileURL: fileURL, note: note, fileIntoSection: nil)
-            onDismiss()
-            return
-        }
-        appState.captureText(
-            project: slug,
-            text: text,
-            sourceApp: sourceApp,
-            sourceTitle: sourceTitle,
-            note: note,
-            fileIntoSection: nil
-        )
-        onDismiss()
+        submit(section: nil)
     }
 
     private func submitToSection() {
-        guard let slug = activeProjectSlug,
-              let section = selectedSectionSlug ?? activeSections.first?.slug,
-              hasPayload else {
-            return
+        guard let section = selectedSectionSlug ?? activeSections.first?.slug else { return }
+        submit(section: section)
+    }
+
+    private func submit(section: String?) {
+        guard let slug = activeProjectSlug, hasPayload, savedWarning == nil else { return }
+        do {
+            let outcome: BinderAppState.CaptureOutcome
+            if let data = attachedImageData {
+                outcome = try appState.captureImageData(
+                    project: slug, pngData: data, note: note, fileIntoSection: section
+                )
+            } else if let file = attachedFileURL {
+                outcome = try appState.captureFile(
+                    project: slug, fileURL: file, note: note, fileIntoSection: section
+                )
+            } else {
+                outcome = try appState.captureText(
+                    project: slug, text: text, sourceApp: sourceApp, sourceTitle: sourceTitle,
+                    note: note, fileIntoSection: section
+                )
+            }
+            captureError = nil
+            switch outcome {
+            case .saved: onDismiss()
+            case .savedWithWarning(let message): savedWarning = message
+            }
+        } catch {
+            captureError = "Couldn’t save clip. \(error.localizedDescription)"
         }
-        if let imgData = attachedImageData {
-            appState.captureImageData(project: slug, pngData: imgData, note: note, fileIntoSection: section)
-            onDismiss()
-            return
-        }
-        if let fileURL = attachedFileURL {
-            appState.captureFile(project: slug, fileURL: fileURL, note: note, fileIntoSection: section)
-            onDismiss()
-            return
-        }
-        appState.captureText(
-            project: slug,
-            text: text,
-            sourceApp: sourceApp,
-            sourceTitle: sourceTitle,
-            note: note,
-            fileIntoSection: section
-        )
-        onDismiss()
     }
 
     private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
