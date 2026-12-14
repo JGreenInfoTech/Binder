@@ -33,6 +33,15 @@ struct MainWindowView: View {
     @State private var commitToRevertFiles: [String] = []
     @State private var hoveredSectionSlug: String?
 
+    private struct DraftChange: Equatable {
+        let file: DraftFile?
+        let edits: String?
+    }
+
+    private var draftChange: DraftChange {
+        DraftChange(file: draftFile, edits: isDraftDirty ? draftMarkdown : nil)
+    }
+
     private var isDraftDirty: Bool {
         draftMarkdown != lastLoadedContent
     }
@@ -173,6 +182,15 @@ struct MainWindowView: View {
         .onDisappear { flushDraft() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             flushDraft()
+        }
+        .onChange(of: draftChange) { previous, current in
+            // Loading a different section must never clear its recovery copy.
+            guard previous.file == current.file else { return }
+            if current.edits == nil {
+                clearDraft()
+            } else {
+                scheduleDraftWrite()
+            }
         }
         .onChange(of: activeTab) { _, _ in focusMode = false }
         .onChange(of: appState.selectedProjectSlug) { _, _ in
@@ -552,10 +570,7 @@ struct MainWindowView: View {
                         dirty: isDraftDirty,
                         conflict: hasExternalDiskConflict,
                         mode: $editorMode,
-                        markdown: Binding(
-                            get: { draftMarkdown },
-                            set: { @MainActor text in editDraft(text) }
-                        ),
+                        markdown: $draftMarkdown,
                         save: { _ = saveDraft() }
                     )
                 }
@@ -760,8 +775,7 @@ struct MainWindowView: View {
         }
     }
 
-    private func editDraft(_ text: String) {
-        draftMarkdown = text
+    private func scheduleDraftWrite() {
         draftWrite?.cancel()
         draftWrite = Task { @MainActor in
             do { try await Task.sleep(for: .milliseconds(300)) }
