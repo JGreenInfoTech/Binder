@@ -552,7 +552,10 @@ struct MainWindowView: View {
                         dirty: isDraftDirty,
                         conflict: hasExternalDiskConflict,
                         mode: $editorMode,
-                        markdown: Binding(get: { draftMarkdown }, set: editDraft),
+                        markdown: Binding(
+                            get: { draftMarkdown },
+                            set: { @MainActor text in editDraft(text) }
+                        ),
                         save: { _ = saveDraft() }
                     )
                 }
