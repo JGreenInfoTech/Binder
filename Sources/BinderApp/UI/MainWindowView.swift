@@ -1,11 +1,26 @@
 import AppKit
 import BinderCore
 import SwiftUI
+import QuickLook
 
 struct MainWindowView: View {
     let appState: BinderAppState
 
+    @State private var showPalette = false
+    @State private var showContext = false
+    @State private var previewURL: URL?
+    @State private var selectedClips: Set<String> = []
+    @State private var archiveSelection = false
+    @State private var deleteSelection = false
+    @State private var inboxScope: InboxScope = .inbox
+    @State private var clipToRemove: Clip?
+    @State private var fileToRemove: URL?
     @State private var showSidebar: Bool = true
+
+    private enum InboxScope: Hashable {
+        case inbox
+        case archived
+    }
     @State private var activeTab: WorkspaceTab = .inbox
     @State private var selectedSectionSlug: String?
     @State private var draftFile: DraftFile?
@@ -17,6 +32,7 @@ struct MainWindowView: View {
     @State private var hasExternalDiskConflict: Bool = false
     private enum Destination {
         case section(String)
+        case searchResult(String, String)
         case project(String, settings: Bool)
         case newProject
     }
@@ -68,13 +84,39 @@ struct MainWindowView: View {
                         delete: { projectToDelete = $0 },
                         createProject: { requestNavigation(.newProject) }
                     )
-                    .frame(minWidth: 185, idealWidth: 218, maxWidth: 280)
+                    .frame(minWidth: 185, idealWidth: 200, maxWidth: 238)
                 }
                 detailArea
                     .frame(minWidth: 565, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(minWidth: BinderTheme.mainWindowMinWidth, minHeight: BinderTheme.mainWindowMinHeight)
+        .disabled(showPalette)
+        .accessibilityHidden(showPalette)
+        .overlay {
+            if showPalette {
+                ZStack {
+                    Color.black.opacity(0.36)
+                        .contentShape(Rectangle())
+                        .onTapGesture { showPalette = false }
+                    CommandPalette(state: appState, cancel: { showPalette = false }) { action in
+                        showPalette = false
+                        executePaletteAction(action)
+                    }
+                    .contentShape(Rectangle())
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .shadow(color: .black.opacity(0.28), radius: 22, y: 8)
+                    .onExitCommand { showPalette = false }
+                }
+            }
+        }
+        .quickLookPreview($previewURL)
+        .sheet(isPresented: $showContext) {
+            if let project = appState.selectedProjectSlug, let config = appState.selectedProjectConfig {
+                ContextInspector(state: appState, project: project, config: config)
+            }
+        }
         .sheet(isPresented: $showNewProjectSheet) {
             NewProjectSheet(appState: appState)
         }
@@ -92,6 +134,52 @@ struct MainWindowView: View {
             if let slug = appState.selectedProjectSlug {
                 RenameSectionSheet(appState: appState, projectSlug: slug, section: section)
             }
+        }
+        .alert(
+            "Remove Clip from Binder?",
+            isPresented: Binding(
+                get: { clipToRemove != nil },
+                set: { if !$0 { clipToRemove = nil } }
+            ),
+            presenting: clipToRemove
+        ) { clip in
+            Button("Remove", role: .destructive) {
+                if let slug = appState.selectedProjectSlug {
+                    if appState.removeClips(project: slug, ids: [clip.id]) {
+                        selectedClips.remove(clip.id)
+                    }
+                }
+                clipToRemove = nil
+            }
+            Button("Cancel", role: .cancel) {
+                clipToRemove = nil
+            }
+        } message: { clip in
+            if clip.kind == .file {
+                Text("Removes \"\(clip.sourceTitle ?? clip.id)\" from this project's Binder context (including Binder's internal copy and section links). Your original file outside Binder is not touched, and you can undo this in History.")
+            } else {
+                Text("Removes this clip from Binder and search. You can still recover it from History.")
+            }
+        }
+        .alert(
+            "Remove File from Binder?",
+            isPresented: Binding(
+                get: { fileToRemove != nil },
+                set: { if !$0 { fileToRemove = nil } }
+            ),
+            presenting: fileToRemove
+        ) { url in
+            Button("Remove", role: .destructive) {
+                if let slug = appState.selectedProjectSlug {
+                    appState.removeProjectFile(project: slug, fileURL: url)
+                }
+                fileToRemove = nil
+            }
+            Button("Cancel", role: .cancel) {
+                fileToRemove = nil
+            }
+        } message: { url in
+            Text("Removes \"\(url.lastPathComponent)\" from this project's Binder context (including Binder's internal copy, clip record, and section links). Your original file outside Binder is not touched, and you can undo this in History.")
         }
         .alert(
             "Delete Section?",
@@ -192,8 +280,10 @@ struct MainWindowView: View {
                 scheduleDraftWrite()
             }
         }
-        .onChange(of: activeTab) { _, _ in focusMode = false }
+        .onChange(of: activeTab) { _, tab in if tab != .sections { focusMode = false } }
         .onChange(of: appState.selectedProjectSlug) { _, _ in
+            selectedClips.removeAll()
+            inboxScope = .inbox
             sectionFilter = ""
             inboxFilter = ""
             focusMode = false
@@ -239,6 +329,11 @@ struct MainWindowView: View {
             .keyboardShortcut("s", modifiers: [.command, .control])
             .help("Toggle Sidebar (⌃⌘S)")
 
+            Button { showPalette = true } label: {
+                Label("Search and Commands", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .help("Search all projects and run commands (⌘K)")
             Divider().frame(height: 18)
             if let config = appState.selectedProjectConfig {
                 Text(config.name).font(.headline).lineLimit(1).help(config.name)
@@ -268,6 +363,11 @@ struct MainWindowView: View {
                     .keyboardShortcut("f", modifiers: [.command, .option])
                     .help("Toggle editor focus (⌥⌘F)")
                 }
+                Button { showContext = true } label: {
+                    Label("Context", systemImage: "square.stack.3d.up")
+                }
+                .help("Inspect agent context (⇧⌘C)")
+                .keyboardShortcut("c", modifiers: [.command, .shift])
                 Button { showProjectSettingsSheet = true } label: {
                     Label("Project Settings", systemImage: "gearshape").labelStyle(.iconOnly)
                 }
@@ -312,27 +412,156 @@ struct MainWindowView: View {
     }
 
     private var filteredClips: [Clip] {
+        let source = inboxScope == .inbox ? appState.inboxClips : appState.archivedClips
         let term = inboxFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return appState.inboxClips }
-        return appState.inboxClips.filter { clip in
-            [clip.sourceApp, clip.sourceTitle, clip.note, clip.file, clip.body]
+        guard !term.isEmpty else { return source }
+        return source.filter { clip in
+            [clip.sourceApp, clip.sourceTitle, clip.sourceURL, clip.note, clip.file, clip.body]
                 .contains { $0?.localizedStandardContains(term) == true }
         }
+    }
+
+    private func inboxActions(project: String, matches: [Clip]) -> some View {
+        let ids = matches.map(\.id).filter { selectedClips.contains($0) }
+        return HStack {
+            Button(ids.count == matches.count ? "Clear" : "Select All") {
+                selectedClips = ids.count == matches.count ? [] : Set(matches.map(\.id))
+            }
+            Text("\(ids.count) selected").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Menu("File into…") {
+                ForEach(appState.sections, id: \.slug) { section in
+                    Button(section.title) {
+                        if appState.organize(project: project, ids: ids, section: section.slug) {
+                            selectedClips.removeAll()
+                        }
+                    }
+                }
+            }
+            .fixedSize()
+            .disabled(ids.isEmpty || appState.sections.isEmpty)
+            Button { archiveSelection = true } label: {
+                Label("Archive", systemImage: "archivebox").labelStyle(.iconOnly)
+            }
+            .help("Archive selected clips")
+            .disabled(ids.isEmpty)
+            .confirmationDialog("Archive \(ids.count) selected clips?", isPresented: $archiveSelection, titleVisibility: .visible) {
+                Button("Archive") {
+                    if appState.organize(project: project, ids: ids, section: nil) {
+                        selectedClips.removeAll()
+                    }
+                }
+            }
+            Button(role: .destructive) { deleteSelection = true } label: {
+                Label("Remove from Binder", systemImage: "trash").labelStyle(.iconOnly)
+            }
+            .help("Remove selected clips from Binder")
+            .disabled(ids.isEmpty)
+            .confirmationDialog(
+                "Remove \(ids.count) selected clip(s) from Binder?",
+                isPresented: $deleteSelection,
+                titleVisibility: .visible
+            ) {
+                Button("Remove", role: .destructive) {
+                    if appState.removeClips(project: project, ids: ids) {
+                        selectedClips.removeAll()
+                    }
+                }
+            } message: {
+                Text("Removes selected clips and Binder's internal file copies. Original files outside Binder are never deleted, and you can undo this in History.")
+            }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 12)
     }
 
     private func inboxSortView(projectSlug: String) -> some View {
         HSplitView {
             VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
                 HStack {
-                    Text("Inbox").font(.title2.weight(.semibold))
+                    Text(inboxScope == .inbox ? "Inbox" : "Archived").font(.title2.weight(.semibold))
+                    if !appState.archivedClips.isEmpty || inboxScope == .archived {
+                        Picker("Scope", selection: $inboxScope) {
+                            Text("Inbox (\(appState.inboxClips.count))").tag(InboxScope.inbox)
+                            Text("Archived (\(appState.archivedClips.count))").tag(InboxScope.archived)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
+                    }
                     Spacer()
                     WorkspaceFilter(prompt: "Filter clips", text: $inboxFilter)
-                        .frame(maxWidth: 240)
+                        .frame(maxWidth: 220)
                 }
                 .padding([.top, .horizontal], BinderTheme.spacingMD)
 
                 let matches = filteredClips
-                if appState.inboxClips.isEmpty {
+                if inboxScope == .archived {
+                    if appState.archivedClips.isEmpty {
+                        ContentUnavailableView(
+                            "No Archived Clips",
+                            systemImage: "archivebox",
+                            description: Text("Filed and archived clips appear here so you can restore or remove them from Binder.")
+                        )
+                    } else if matches.isEmpty {
+                        ContentUnavailableView.search(text: inboxFilter)
+                    } else {
+                        List(matches, id: \.id) { clip in
+                            HStack(alignment: .top, spacing: BinderTheme.spacingSM) {
+                                VStack(alignment: .leading, spacing: BinderTheme.spacingXS) {
+                                    HStack {
+                                        Image(systemName: clip.kind == .file ? "doc.fill" : "text.alignleft")
+                                            .font(BinderTheme.captionFont)
+                                            .foregroundStyle(BinderTheme.textSecondary)
+                                        Text(clip.sourceApp ?? "Clip")
+                                            .font(BinderTheme.captionFont.weight(.semibold))
+                                        if let label = clip.sourceTitle ?? clip.sourceURL, !label.isEmpty {
+                                            Text("· \(label)")
+                                                .font(BinderTheme.captionFont)
+                                                .foregroundStyle(BinderTheme.textSecondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Text(clip.contentTokens.map { (clip.tokensExact ? "" : "~") + $0.formatted() + " tok" } ?? "Tokens unavailable")
+                                            .font(BinderTheme.badgeFont)
+                                            .foregroundStyle(BinderTheme.textSecondary)
+                                    }
+                                    if let note = clip.note, !note.isEmpty {
+                                        Text(note)
+                                            .font(BinderTheme.captionFont.italic())
+                                            .foregroundStyle(BinderTheme.accent)
+                                    }
+                                    Text(clip.body.trimmingCharacters(in: .whitespacesAndNewlines))
+                                        .font(BinderTheme.bodyFont)
+                                        .lineLimit(2)
+                                }
+                                VStack(spacing: 4) {
+                                    Button("Restore") {
+                                        appState.restoreArchivedClip(project: projectSlug, clipID: clip.id)
+                                    }
+                                    .controlSize(.mini)
+                                    Button(role: .destructive) {
+                                        clipToRemove = clip
+                                    } label: {
+                                        Label("Remove", systemImage: "trash").labelStyle(.iconOnly)
+                                    }
+                                    .controlSize(.mini)
+                                    .help("Remove from Binder")
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .contextMenu {
+                                Button("Restore to Inbox") {
+                                    appState.restoreArchivedClip(project: projectSlug, clipID: clip.id)
+                                }
+                                Divider()
+                                Button("Remove from Binder…", role: .destructive) {
+                                    clipToRemove = clip
+                                }
+                            }
+                        }
+                    }
+                } else if appState.inboxClips.isEmpty {
                     ContentUnavailableView(
                         "Inbox Empty",
                         systemImage: "tray",
@@ -341,7 +570,8 @@ struct MainWindowView: View {
                 } else if matches.isEmpty {
                     ContentUnavailableView.search(text: inboxFilter)
                 } else {
-                    List(matches, id: \.id) { clip in
+                    inboxActions(project: projectSlug, matches: matches)
+                    List(matches, id: \.id, selection: $selectedClips) { clip in
                         VStack(alignment: .leading, spacing: BinderTheme.spacingXS) {
                             HStack {
                                 Image(systemName: clip.kind == .file ? "doc.fill" : "text.alignleft")
@@ -349,14 +579,14 @@ struct MainWindowView: View {
                                     .foregroundStyle(BinderTheme.accent)
                                 Text(clip.sourceApp ?? "Clip")
                                     .font(BinderTheme.captionFont.weight(.semibold))
-                                if let title = clip.sourceTitle {
-                                    Text("· \(title)")
+                                if let label = clip.sourceTitle ?? clip.sourceURL, !label.isEmpty {
+                                    Text("· \(label)")
                                         .font(BinderTheme.captionFont)
                                         .foregroundStyle(BinderTheme.textSecondary)
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Text("~\(clip.tokens) tok")
+                                Text(clip.contentTokens.map { (clip.tokensExact ? "" : "~") + $0.formatted() + " tok" } ?? "Tokens unavailable")
                                     .font(BinderTheme.badgeFont)
                                     .foregroundStyle(BinderTheme.textSecondary)
                             }
@@ -379,6 +609,7 @@ struct MainWindowView: View {
                             }
                         }
                         .padding(.vertical, 4)
+                        .tag(clip.id)
                         .draggable(clip.id)
                         .contextMenu {
                             Menu("File into section…") {
@@ -388,11 +619,17 @@ struct MainWindowView: View {
                                     }
                                 }
                             }
+                            Divider()
+                            Button("Remove from Binder…", role: .destructive) {
+                                clipToRemove = clip
+                            }
                         }
                     }
                 }
             }
             .frame(minWidth: 320)
+            .onChange(of: inboxFilter) { _, _ in selectedClips.removeAll() }
+            .onChange(of: inboxScope) { _, _ in selectedClips.removeAll() }
 
             VStack(alignment: .leading, spacing: BinderTheme.spacingSM) {
                 Text("Drag clips here to file")
@@ -520,7 +757,7 @@ struct MainWindowView: View {
                 }
             }
         }
-        .frame(minWidth: 170, idealWidth: 200, maxWidth: 260)
+        .frame(minWidth: 170, idealWidth: 190, maxWidth: 220)
     }
 
     private func sectionsEditorView(projectSlug: String) -> some View {
@@ -616,8 +853,9 @@ struct MainWindowView: View {
                                 .background(Color.black.opacity(0.15), in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
 
                                 Text(url.lastPathComponent)
-                                    .font(BinderTheme.captionFont.weight(.medium))
-                                    .lineLimit(1)
+                                    .font(BinderTheme.bodyFont.weight(.medium))
+                                    .help(url.lastPathComponent)
+                                    .lineLimit(2, reservesSpace: true)
                                     .truncationMode(.middle)
 
                                 HStack {
@@ -625,6 +863,11 @@ struct MainWindowView: View {
                                         .font(BinderTheme.captionFont)
                                         .foregroundStyle(BinderTheme.textSecondary)
                                     Spacer()
+                                    Button { previewURL = url } label: {
+                                        Label("Quick Look", systemImage: "eye").labelStyle(.iconOnly)
+                                    }
+                                    .controlSize(.mini)
+                                    .help("Quick Look")
                                     Button("Open") {
                                         NSWorkspace.shared.open(url)
                                     }
@@ -633,6 +876,13 @@ struct MainWindowView: View {
                                         NSWorkspace.shared.activateFileViewerSelecting([url])
                                     }
                                     .controlSize(.mini)
+                                    Button(role: .destructive) {
+                                        fileToRemove = url
+                                    } label: {
+                                        Label("Remove from Binder", systemImage: "trash").labelStyle(.iconOnly)
+                                    }
+                                    .controlSize(.mini)
+                                    .help("Remove from Binder (original file outside Binder is untouched)")
                                 }
                             }
                             .padding(BinderTheme.spacingSM)
@@ -641,6 +891,15 @@ struct MainWindowView: View {
                                 RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusMD)
                                     .stroke(BinderTheme.surfaceBorder, lineWidth: 1)
                             )
+                            .contextMenu {
+                                Button("Quick Look") { previewURL = url }
+                                Button("Open") { NSWorkspace.shared.open(url) }
+                                Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                Divider()
+                                Button("Remove from Binder…", role: .destructive) {
+                                    fileToRemove = url
+                                }
+                            }
                         }
                     }
                     .padding(BinderTheme.spacingLG)
@@ -651,7 +910,40 @@ struct MainWindowView: View {
 
     private func proposalsListView(projectSlug: String) -> some View {
         let records = appState.proposalWatcher.allRecords.filter { $0.request.project == projectSlug }
-        return Group {
+        let activeGrants = appState.proposalWatcher.activeTrustGrants(forProject: projectSlug)
+        return VStack(spacing: 0) {
+            if !activeGrants.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: BinderTheme.spacingSM) {
+                        Image(systemName: "clock.badge.checkmark")
+                            .foregroundStyle(BinderTheme.accent)
+                        Text("Active 1-Hour Approvals")
+                            .font(BinderTheme.captionFont.weight(.semibold))
+                        Spacer()
+                        Button("Revoke All") {
+                            appState.proposalWatcher.revokeAllTrust(forProject: projectSlug)
+                        }
+                        .controlSize(.small)
+                    }
+                    ForEach(activeGrants) { grant in
+                        HStack(spacing: 8) {
+                            Text("\(grant.agent) · \(grant.opName) — expires \(grant.expiresAt.formatted(date: .omitted, time: .shortened)) (\(max(1, grant.remainingSeconds() / 60))m left)")
+                                .font(BinderTheme.captionFont)
+                                .foregroundStyle(BinderTheme.textSecondary)
+                            Spacer()
+                            Button("Revoke") {
+                                appState.proposalWatcher.revokeTrust(id: grant.id)
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                .padding(.horizontal, BinderTheme.spacingMD)
+                .padding(.vertical, 8)
+                .background(BinderTheme.surfaceSecondary)
+                Divider()
+            }
+
             if records.isEmpty {
                 ContentUnavailableView(
                     "No Proposals Yet",
@@ -676,6 +968,11 @@ struct MainWindowView: View {
                                 Text("Note: \(note)")
                                     .font(BinderTheme.captionFont.italic())
                                     .foregroundStyle(BinderTheme.textSecondary)
+                            }
+                            if let err = record.result?.error, !err.isEmpty {
+                                Text(err)
+                                    .font(BinderTheme.captionFont)
+                                    .foregroundStyle(BinderTheme.warningText)
                             }
                             HStack(spacing: 8) {
                                 Text(record.request.created.formatted(date: .abbreviated, time: .shortened))
@@ -719,7 +1016,21 @@ struct MainWindowView: View {
     }
 
     private var historyView: some View {
-        Group {
+        VStack {
+            if let slug = appState.selectedProjectSlug {
+                let pending = appState.commitScheduler.hasPendingChanges(in: slug)
+                HStack {
+                    Text(pending ? "Local history pending" : "No queued changes")
+                        .foregroundStyle(BinderTheme.textSecondary)
+                    Spacer()
+                    Button("Sync Now") {
+                        appState.commitScheduler.flushNow(only: slug)
+                    }
+                    .disabled(!pending)
+                    .help("Record this project’s queued saves and captures in local Git history. Nothing is uploaded.")
+                }
+                .padding()
+            }
             if appState.historyCommits == nil {
                 ProgressView("Loading history…")
             } else if appState.historyCommits?.isEmpty == true {
@@ -752,6 +1063,43 @@ struct MainWindowView: View {
         }
     }
 
+    private func executePaletteAction(_ action: PaletteAction) {
+        switch action {
+        case .about:
+            AboutBinder.show()
+        case .context:
+            showContext = true
+        case .tab(let tab):
+            activeTab = tab
+        case .newProject:
+            requestNavigation(.newProject)
+        case .newSection:
+            showNewSectionSheet = true
+        case .settings:
+            showProjectSettingsSheet = true
+        case .focus:
+            activeTab = .sections
+            focusMode = true
+        case .project(let slug):
+            if slug != appState.selectedProjectSlug {
+                requestNavigation(.project(slug, settings: false))
+            }
+        case .section(let project, let section):
+            if project == appState.selectedProjectSlug && section == selectedSectionSlug {
+                activeTab = .sections
+                sectionFilter = ""
+            } else {
+                requestNavigation(.searchResult(project, section))
+            }
+        case .clip(let project, let id):
+            do {
+                previewURL = try appState.store.findClipURL(project: project, clipID: id).url
+            } catch {
+                appState.lastError = error.localizedDescription
+            }
+        }
+    }
+
     private func requestNavigation(_ destination: Destination) {
         if case .project(let slug, true) = destination, slug == appState.selectedProjectSlug {
             showProjectSettingsSheet = true
@@ -764,6 +1112,17 @@ struct MainWindowView: View {
 
     private func navigate(to destination: Destination) {
         switch destination {
+        case .searchResult(let project, let section):
+            if project != appState.selectedProjectSlug { appState.selectProject(project) }
+            guard project == appState.selectedProjectSlug else { return }
+            guard appState.sections.contains(where: { $0.slug == section }) else {
+                appState.lastError = "This section is no longer available."
+                return
+            }
+            activeTab = .sections
+            sectionFilter = ""
+            selectedSectionSlug = section
+            syncSelectedSection(force: true)
         case .section(let slug):
             selectedSectionSlug = slug
             syncSelectedSection(force: true)
@@ -872,7 +1231,7 @@ struct MainWindowView: View {
     }
 
     private func isImageFile(_ url: URL) -> Bool {
-        ["png", "jpg", "jpeg", "webp", "gif", "heic"].contains(url.pathExtension.lowercased())
+        ["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "tif"].contains(url.pathExtension.lowercased())
     }
 
     private func loadProjectImage(projectSlug: String, relativeOrAbsPath: String) -> NSImage? {

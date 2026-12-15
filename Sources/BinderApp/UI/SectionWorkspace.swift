@@ -29,30 +29,25 @@ struct SectionWorkspace: View {
         VStack(spacing: 0) {
             header
             Divider()
-            GeometryReader { proxy in
-                let layout = proxy.size.width >= 640
-                    ? AnyLayout(HStackLayout(spacing: 0))
-                    : AnyLayout(VStackLayout(spacing: 0))
-                layout {
-                    if mode != .preview {
-                        TextEditor(text: $markdown)
-                            .accessibilityLabel(Text(section.title))
-                            .font(.system(size: 14, design: .monospaced))
-                            .lineSpacing(4)
-                            .scrollContentBackground(.hidden)
-                            .padding(16)
-                            .background(Color(nsColor: .textBackgroundColor))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    if mode == .split { Divider() }
-                    if mode != .edit {
-                        WorkspacePreview(markdown: markdown, projectURL: projectURL, live: mode == .split)
-                            .id(projectURL.appendingPathComponent(section.slug))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .background(Color(nsColor: .controlBackgroundColor))
+            switch mode {
+            case .edit:
+                editor
+            case .preview:
+                preview
+            case .split:
+                GeometryReader { proxy in
+                    if proxy.size.width >= 640 {
+                        HSplitView {
+                            editor.frame(minWidth: 235)
+                            preview.frame(minWidth: 235)
+                        }
+                    } else {
+                        VSplitView {
+                            editor.frame(minHeight: 100)
+                            preview.frame(minHeight: 100)
+                        }
                     }
                 }
-                .frame(width: proxy.size.width, height: proxy.size.height)
             }
             Divider()
             HStack(spacing: 8) {
@@ -74,6 +69,24 @@ struct SectionWorkspace: View {
             .background(.bar)
         }
         .frame(minWidth: 370, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var editor: some View {
+        TextEditor(text: $markdown)
+            .accessibilityLabel(Text(section.title))
+            .font(.system(size: 14, design: .monospaced))
+            .lineSpacing(4)
+            .scrollContentBackground(.hidden)
+            .padding(16)
+            .background(Color(nsColor: .textBackgroundColor))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var preview: some View {
+        WorkspacePreview(markdown: markdown, projectURL: projectURL, live: mode == .split)
+            .id(projectURL.appendingPathComponent(section.slug))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .controlBackgroundColor))
     }
 
     private var header: some View {

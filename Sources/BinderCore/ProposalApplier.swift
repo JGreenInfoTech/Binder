@@ -96,9 +96,11 @@ public struct ProposalApplier: Sendable {
         let finalConfig: ProjectConfig
         let sectionsToWrite: [String: String]
         let sectionsToDelete: Set<String>
+        let createdSections: [CreatedSectionInfo]
         let newInboxClips: [Clip]
         let clipsToArchive: [String: URL]   // clipID -> original inbox URL
         let clipsToDelete: [String: (url: URL, inArchive: Bool)]
+        let managedFilesToDelete: [URL]
     }
 
     /// Simulates all operations sequentially against an in-memory working copy of the project.
@@ -138,9 +140,11 @@ public struct ProposalApplier: Sendable {
 
         var sectionsToWrite: [String: String] = [:]
         var sectionsToDelete: Set<String> = []
+        var createdSectionSlugs: [String] = []
         var newInboxClips: [Clip] = []
         var clipsToArchive: [String: URL] = [:]
         var clipsToDelete: [String: (url: URL, inArchive: Bool)] = [:]
+        var managedFilesToDelete: [URL] = []
 
         var opPreviews: [OperationPreview] = []
         var totalAdded = 0
@@ -151,12 +155,14 @@ public struct ProposalApplier: Sendable {
             case .addClip(let text, let source, let note):
                 let tokens = store.estimator.estimate(text)
                 let newID = store.generateUniqueClipID(project: request.project, avoiding: Set(inboxClips.keys).union(archiveClips.keys).union(newInboxClips.map(\.id)))
+                let parsedURL = BinderUtilities.parseWebURL(source)
+                let sourceTitle = parsedURL == nil ? source : nil
                 let clip = Clip(
                     id: newID,
                     captured: Date(),
                     sourceApp: request.agent,
-                    sourceTitle: source,
-                    sourceURL: nil,
+                    sourceTitle: sourceTitle,
+                    sourceURL: parsedURL,
                     kind: .text,
                     file: nil,
                     tokens: tokens,
@@ -231,35 +237,49 @@ public struct ProposalApplier: Sendable {
                     diffLines: []
                 ))
 
-            case .createSection(let title, let after):
-                let slug = BinderUtilities.slugify(title)
+            case .createSection(let title, let after, let style, let content):
+                let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedTitle.isEmpty else {
+                    throw BinderError.invalidOperation("create_section requires a non-empty 'title'")
+                }
+                let slug = BinderUtilities.slugify(trimmedTitle)
                 try BinderUtilities.validateIdentifier(slug, kind: "section")
                 if workingConfig.sections.contains(where: { $0.slug == slug }) {
                     throw BinderError.sectionAlreadyExists(project: request.project, section: slug)
                 }
-                let def = SectionDefinition(slug: slug, title: title)
-                if let after, let idx = workingConfig.sections.firstIndex(where: { $0.slug == after }) {
+                let effectiveStyle = (style == .log) ? SectionStyle.log : nil
+                let def = SectionDefinition(slug: slug, title: trimmedTitle, style: effectiveStyle)
+                if let after, !after.isEmpty {
+                    guard let idx = workingConfig.sections.firstIndex(where: { $0.slug == after }) else {
+                        let available = workingConfig.sections.map(\.slug).joined(separator: ", ")
+                        throw BinderError.invalidOperation("Unknown 'after' section '\(after)' in create_section. Available: \(available)")
+                    }
                     workingConfig.sections.insert(def, at: workingConfig.sections.index(after: idx))
                 } else {
                     workingConfig.sections.append(def)
                 }
                 configChanged = true
-                let initialContent = "# \(title)\n"
+                let initialContent = content ?? "# \(trimmedTitle)\n"
                 workingSections[slug] = initialContent
                 sectionVersions[slug] = BinderUtilities.versionHash(for: initialContent)
                 sectionsToWrite[slug] = initialContent
                 sectionsToDelete.remove(slug)
+                createdSectionSlugs.append(slug)
 
                 let afterLabel = after.map { " after `\($0)`" } ?? ""
+                let addedTokens = store.estimator.estimate(initialContent)
+                let previewLines = initialContent.components(separatedBy: "\n").enumerated().map {
+                    DiffLine(id: $0.offset, kind: .added, text: $0.element)
+                }
                 opPreviews.append(OperationPreview(
                     id: index,
                     opName: op.opName,
-                    summary: "Create section \"\(title)\"\(afterLabel)",
-                    addedTokens: 3,
+                    summary: "Create section \"\(trimmedTitle)\"\(afterLabel)",
+                    addedTokens: addedTokens,
                     removedTokens: 0,
-                    diffLines: [DiffLine(id: 0, kind: .added, text: "# \(title)")]
+                    diffLines: previewLines
                 ))
-                totalAdded += 3
+                totalAdded += addedTokens
 
             case .updateSection(let sectionSlug, let baseVersion, let content, let edits):
                 try BinderUtilities.validateIdentifier(sectionSlug, kind: "section")
@@ -269,7 +289,7 @@ public struct ProposalApplier: Sendable {
                     throw BinderError.sectionNotFound(project: request.project, section: sectionSlug)
                 }
                 // Allow matching either current version OR empty baseVersion when updating a section created earlier in the same proposal.
-                let createdInSameProposal = sectionsToWrite[sectionSlug] != nil && currentContent == "# \(def.title)\n"
+                let createdInSameProposal = createdSectionSlugs.contains(sectionSlug) && sectionsToWrite[sectionSlug] != nil
                 if currentVersion != baseVersion && !(createdInSameProposal && baseVersion.isEmpty) {
                     let preview = ProposalPreview(
                         proposalID: request.id,
@@ -286,9 +306,11 @@ public struct ProposalApplier: Sendable {
                         finalConfig: workingConfig,
                         sectionsToWrite: [:],
                         sectionsToDelete: [],
+                        createdSections: [],
                         newInboxClips: [],
                         clipsToArchive: [:],
-                        clipsToDelete: [:]
+                        clipsToDelete: [:],
+                        managedFilesToDelete: []
                     )
                 }
 
@@ -320,14 +342,19 @@ public struct ProposalApplier: Sendable {
 
             case .reorderSections(let order):
                 let bySlug = Dictionary(uniqueKeysWithValues: workingConfig.sections.map { ($0.slug, $0) })
+                let unknown = order.filter { bySlug[$0] == nil }
+                guard unknown.isEmpty else {
+                    let available = workingConfig.sections.map(\.slug).joined(separator: ", ")
+                    throw BinderError.invalidOperation("Unknown section(s) in reorder_sections: \(unknown.joined(separator: ", ")). Available: \(available)")
+                }
+                var seen = Set<String>()
                 var reordered: [SectionDefinition] = []
-                for s in order {
+                for s in order where seen.insert(s).inserted {
                     if let def = bySlug[s] {
                         reordered.append(def)
                     }
                 }
-                let orderedSet = Set(reordered.map(\.slug))
-                for def in workingConfig.sections where !orderedSet.contains(def.slug) {
+                for def in workingConfig.sections where !seen.contains(def.slug) {
                     reordered.append(def)
                 }
                 workingConfig.sections = reordered
@@ -350,7 +377,10 @@ public struct ProposalApplier: Sendable {
                           let def = workingConfig.sections.first(where: { $0.slug == sectionSlug }) else {
                         throw BinderError.sectionNotFound(project: request.project, section: sectionSlug)
                     }
-                    if let baseVersion, currentVersion != baseVersion {
+                    guard let baseVersion, !baseVersion.isEmpty else {
+                        throw BinderError.invalidOperation("delete for 'section:\(sectionSlug)' requires 'base_version' from read_section")
+                    }
+                    if currentVersion != baseVersion {
                         let preview = ProposalPreview(
                             proposalID: request.id,
                             project: request.project,
@@ -366,9 +396,11 @@ public struct ProposalApplier: Sendable {
                             finalConfig: workingConfig,
                             sectionsToWrite: [:],
                             sectionsToDelete: [],
+                            createdSections: [],
                             newInboxClips: [],
                             clipsToArchive: [:],
-                            clipsToDelete: [:]
+                            clipsToDelete: [:],
+                            managedFilesToDelete: []
                         )
                     }
                     workingConfig.sections.removeAll { $0.slug == sectionSlug }
@@ -393,39 +425,71 @@ public struct ProposalApplier: Sendable {
 
                 case .clip(let clipID):
                     try BinderUtilities.validateIdentifier(clipID, kind: "clip")
-                    if let entry = inboxClips.removeValue(forKey: clipID) {
-                        clipsToArchive.removeValue(forKey: clipID)
-                        clipsToDelete[clipID] = (entry.url, false)
-                        totalRemoved += entry.clip.tokens
-                        opPreviews.append(OperationPreview(
-                            id: index,
-                            opName: op.opName,
-                            summary: "Delete inbox clip `\(clipID)`",
-                            addedTokens: 0,
-                            removedTokens: entry.clip.tokens,
-                            diffLines: entry.clip.body.components(separatedBy: "\n").enumerated().map {
-                                DiffLine(id: $0.offset, kind: .removed, text: $0.element)
-                            }
-                        ))
-                    } else if let entry = archiveClips.removeValue(forKey: clipID) {
-                        clipsToArchive.removeValue(forKey: clipID)
-                        clipsToDelete[clipID] = (entry.url, true)
-                        totalRemoved += entry.clip.tokens
-                        opPreviews.append(OperationPreview(
-                            id: index,
-                            opName: op.opName,
-                            summary: "Delete archived clip `\(clipID)`",
-                            addedTokens: 0,
-                            removedTokens: entry.clip.tokens,
-                            diffLines: entry.clip.body.components(separatedBy: "\n").enumerated().map {
-                                DiffLine(id: $0.offset, kind: .removed, text: $0.element)
-                            }
-                        ))
+                    let entry: (clip: Clip, url: URL)
+                    let inArchive: Bool
+                    if let inboxEntry = inboxClips.removeValue(forKey: clipID) {
+                        entry = inboxEntry
+                        inArchive = false
+                    } else if let archiveEntry = archiveClips.removeValue(forKey: clipID) {
+                        entry = archiveEntry
+                        inArchive = true
                     } else {
                         throw BinderError.clipNotFound(project: request.project, clipID: clipID)
                     }
+
+                    clipsToArchive.removeValue(forKey: clipID)
+                    clipsToDelete[clipID] = (entry.url, inArchive)
+                    totalRemoved += entry.clip.tokens
+
+                    var diffLines = entry.clip.body.components(separatedBy: "\n").enumerated().map {
+                        DiffLine(id: $0.offset, kind: .removed, text: $0.element)
+                    }
+                    var summary = inArchive ? "Remove archived clip `\(clipID)`" : "Remove inbox clip `\(clipID)`"
+
+                    if entry.clip.kind == .file {
+                        if let managedURL = store.managedFileURL(project: request.project, fileRef: entry.clip.file),
+                           FileManager.default.fileExists(atPath: managedURL.path) {
+                            managedFilesToDelete.append(managedURL)
+                            summary += " and Binder copy (original file untouched)"
+                        }
+                        for def in workingConfig.sections {
+                            guard let current = workingSections[def.slug] else { continue }
+                            let cleaned = SectionOperations.removeFileReference(
+                                clipID: clipID,
+                                fileRef: entry.clip.file,
+                                from: current
+                            )
+                            if cleaned != current {
+                                workingSections[def.slug] = cleaned
+                                sectionVersions[def.slug] = BinderUtilities.versionHash(for: cleaned)
+                                sectionsToWrite[def.slug] = cleaned
+                                sectionsToDelete.remove(def.slug)
+                                let (_, removed, secLines) = computeContextualDiff(before: current, after: cleaned)
+                                totalRemoved += removed
+                                let offset = diffLines.count
+                                diffLines.append(contentsOf: secLines.enumerated().map {
+                                    DiffLine(id: offset + $0.offset, kind: $0.element.kind, text: $0.element.text)
+                                })
+                            }
+                        }
+                    }
+
+                    opPreviews.append(OperationPreview(
+                        id: index,
+                        opName: op.opName,
+                        summary: summary,
+                        addedTokens: 0,
+                        removedTokens: entry.clip.tokens,
+                        diffLines: diffLines
+                    ))
                 }
             }
+        }
+
+        let createdSections: [CreatedSectionInfo] = createdSectionSlugs.compactMap { slug in
+            guard let def = workingConfig.sections.first(where: { $0.slug == slug }),
+                  let version = sectionVersions[slug] else { return nil }
+            return CreatedSectionInfo(slug: def.slug, title: def.title, baseVersion: version)
         }
 
         let preview = ProposalPreview(
@@ -441,10 +505,32 @@ public struct ProposalApplier: Sendable {
             finalConfig: workingConfig,
             sectionsToWrite: sectionsToWrite,
             sectionsToDelete: sectionsToDelete,
+            createdSections: createdSections,
             newInboxClips: newInboxClips,
             clipsToArchive: clipsToArchive,
-            clipsToDelete: clipsToDelete
+            clipsToDelete: clipsToDelete,
+            managedFilesToDelete: managedFilesToDelete
         )
+    }
+
+    /// Direct user action. Preserve the visible inbox order when appending to a section.
+    package func organizeInbox(project: String, ids: [String], section: String?) throws {
+        guard !ids.isEmpty, Set(ids).count == ids.count else {
+            throw BinderError.invalidOperation("Select one or more distinct inbox clips.")
+        }
+        let operations: [ProposalOperation]
+        let reason: String
+        if let section {
+            operations = ids.map { .fileClip(clipID: $0, section: section, position: "bottom") }
+            reason = "File \(ids.count) clips into \(section)"
+        } else {
+            operations = [.archiveClips(clipIDs: ids)]
+            reason = "Archive \(ids.count) clips in \(project)"
+        }
+        let result = apply(ProposalRequest(project: project, agent: "user", reason: reason, ops: operations))
+        guard result.status == .applied else {
+            throw BinderError.invalidOperation(result.error ?? result.note ?? "Could not organize inbox.")
+        }
     }
 
     public func preview(_ request: ProposalRequest) throws -> ProposalPreview {
@@ -479,7 +565,7 @@ public struct ProposalApplier: Sendable {
             plan = try simulate(effectiveRequest)
         } catch let err as BinderError {
             if case .staleVersion = err {
-                return ProposalResult(id: request.id, status: .stale, note: err.localizedDescription, decidedAt: now, error: err.localizedDescription)
+                return ProposalResult(id: request.id, status: .stale, decidedAt: now, error: err.localizedDescription)
             }
             return ProposalResult(id: request.id, status: .failed, decidedAt: now, error: err.localizedDescription)
         } catch {
@@ -490,7 +576,6 @@ public struct ProposalApplier: Sendable {
             return ProposalResult(
                 id: request.id,
                 status: .stale,
-                note: plan.preview.staleReason,
                 decidedAt: now,
                 error: plan.preview.staleReason
             )
@@ -501,16 +586,17 @@ public struct ProposalApplier: Sendable {
         let fm = FileManager.default
         var backups: [URL: Data?] = [:] // nil means file did not exist prior to apply
 
-        func snapshot(_ url: URL) {
+        func snapshot(_ url: URL) throws {
             guard backups[url] == nil else { return }
-            backups[url] = fm.fileExists(atPath: url.path) ? (try? Data(contentsOf: url)) : nil
+            let original = fm.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+            backups.updateValue(original, forKey: url)
         }
 
         var touchedPaths: [String] = []
         do {
             if plan.configChanged {
                 let cfgURL = store.projectConfigURL(for: slug)
-                snapshot(cfgURL)
+                try snapshot(cfgURL)
                 let yaml = try plan.finalConfig.encodeToYAML()
                 try BinderUtilities.writeAtomically(Data(yaml.utf8), to: cfgURL)
                 touchedPaths.append("\(slug)/project.yaml")
@@ -518,14 +604,14 @@ public struct ProposalApplier: Sendable {
 
             for (secSlug, content) in plan.sectionsToWrite {
                 let secURL = store.sectionFileURL(project: slug, section: secSlug)
-                snapshot(secURL)
+                try snapshot(secURL)
                 try BinderUtilities.writeAtomically(Data(content.utf8), to: secURL)
                 touchedPaths.append("\(slug)/sections/\(secSlug).md")
             }
 
             for secSlug in plan.sectionsToDelete {
                 let secURL = store.sectionFileURL(project: slug, section: secSlug)
-                snapshot(secURL)
+                try snapshot(secURL)
                 if fm.fileExists(atPath: secURL.path) {
                     try fm.removeItem(at: secURL)
                 }
@@ -534,7 +620,7 @@ public struct ProposalApplier: Sendable {
 
             for clip in plan.newInboxClips {
                 let dest = store.inboxURL(for: slug).appendingPathComponent(clip.filename)
-                snapshot(dest)
+                try snapshot(dest)
                 let serialized = try clip.serialize()
                 try BinderUtilities.writeAtomically(Data(serialized.utf8), to: dest)
                 touchedPaths.append("\(slug)/inbox/\(clip.filename)")
@@ -543,20 +629,28 @@ public struct ProposalApplier: Sendable {
             try fm.createDirectory(at: store.archiveURL(for: slug), withIntermediateDirectories: true)
             for (_, srcURL) in plan.clipsToArchive {
                 let destURL = store.archiveURL(for: slug).appendingPathComponent(srcURL.lastPathComponent)
-                snapshot(srcURL)
-                snapshot(destURL)
+                try snapshot(srcURL)
+                try snapshot(destURL)
                 try fm.moveItem(at: srcURL, to: destURL)
                 touchedPaths.append("\(slug)/inbox/\(srcURL.lastPathComponent)")
                 touchedPaths.append("\(slug)/archive/\(srcURL.lastPathComponent)")
             }
 
             for (_, info) in plan.clipsToDelete {
-                snapshot(info.url)
+                try snapshot(info.url)
                 if fm.fileExists(atPath: info.url.path) {
                     try fm.removeItem(at: info.url)
                 }
                 let folder = info.inArchive ? "archive" : "inbox"
                 touchedPaths.append("\(slug)/\(folder)/\(info.url.lastPathComponent)")
+            }
+
+            for managedURL in plan.managedFilesToDelete {
+                try snapshot(managedURL)
+                if fm.fileExists(atPath: managedURL.path) {
+                    try fm.removeItem(at: managedURL)
+                }
+                touchedPaths.append("\(slug)/files/\(managedURL.lastPathComponent)")
             }
 
             let commitHash = try git.commit(
@@ -573,7 +667,9 @@ public struct ProposalApplier: Sendable {
                 status: .applied,
                 note: reviewerNote,
                 commitHash: commitHash,
-                decidedAt: now
+                decidedAt: now,
+                createdClips: plan.newInboxClips.isEmpty ? nil : plan.newInboxClips.map(\.id),
+                createdSections: plan.createdSections.isEmpty ? nil : plan.createdSections
             )
         } catch {
             // Roll back all mutated files on error.

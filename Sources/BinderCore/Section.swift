@@ -117,6 +117,81 @@ public enum SectionOperations {
         return trimmedExisting + "\n\n" + block + "\n"
     }
 
+    /// Removes filed attachment references for a clip (`<!-- clip:<id> -->` marker, optional clip blockquote note
+    /// immediately preceding the file link, and the markdown link/image pointing to `fileRef`) without disturbing
+    /// surrounding prose or headings.
+    public static func removeFileReference(clipID: String?, fileRef: String?, from sectionContent: String) -> String {
+        let marker = clipID.map { "<!-- clip:\($0) -->" }
+        var linkTargets: [String] = []
+        if let fileRef, !fileRef.isEmpty {
+            let relPath = fileRef.hasPrefix("/") ? fileRef : "../\(fileRef)"
+            linkTargets.append("(\(relPath))")
+            linkTargets.append("(<\(relPath)>)")
+        }
+
+        func isMatchingFileLink(_ line: String) -> Bool {
+            guard !linkTargets.isEmpty else { return false }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("[") || trimmed.hasPrefix("![") else { return false }
+            return linkTargets.contains { trimmed.hasSuffix($0) }
+        }
+
+        let lines = sectionContent.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var keep = Array(repeating: true, count: lines.count)
+
+        var i = 0
+        while i < lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if let marker, trimmed == marker {
+                keep[i] = false
+                // Check if a clip blockquote note + matching file link (or direct file link) immediately follows.
+                var j = i + 1
+                var noteIndices: [Int] = []
+                while j < lines.count {
+                    let nextTrimmed = lines[j].trimmingCharacters(in: .whitespaces)
+                    if nextTrimmed.isEmpty {
+                        j += 1
+                        continue
+                    }
+                    if nextTrimmed.hasPrefix("> ") && noteIndices.isEmpty {
+                        noteIndices.append(j)
+                        j += 1
+                        continue
+                    }
+                    if isMatchingFileLink(nextTrimmed) {
+                        for n in noteIndices { keep[n] = false }
+                        keep[j] = false
+                        i = j
+                    }
+                    break
+                }
+            } else if isMatchingFileLink(trimmed) {
+                keep[i] = false
+            }
+            i += 1
+        }
+
+        var resultLines: [String] = []
+        var blankRun = 0
+        for idx in lines.indices where keep[idx] {
+            let line = lines[idx]
+            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                blankRun += 1
+                if blankRun <= 1 && !resultLines.isEmpty {
+                    resultLines.append("")
+                }
+            } else {
+                blankRun = 0
+                resultLines.append(line)
+            }
+        }
+        while resultLines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            resultLines.removeLast()
+        }
+        guard !resultLines.isEmpty else { return "" }
+        return resultLines.joined(separator: "\n") + "\n"
+    }
+
     /// Parses log-style entries headed by `## YYYY-MM-DD — <title>` (supports em-dash, en-dash, or hyphen).
     /// Returns any preamble before the first entry and the entries in document order.
     public static func parseLogEntries(from markdown: String) -> (preamble: String, entries: [LogEntry]) {

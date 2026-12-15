@@ -4,6 +4,7 @@ import PDFKit
 public enum ClipPayload: Sendable, Equatable {
     case text(String)
     case pdfText(String)
+    case documentText(text: String, format: String)
     case image(base64: String, mimeType: String)
     case binaryInfo(filename: String, bytes: Int64)
 }
@@ -26,6 +27,7 @@ public enum ClipMediaReader {
     /// Resolves a clip's readable payload:
     /// - Text clips -> `.text`
     /// - PDF file clips -> extracted text via PDFKit
+    /// - Office file clips (`.xlsx`, `.docx`) -> native extracted text via `OfficeDocumentExtractor`
     /// - Image file clips -> base64 + MIME type (for MCP image content blocks)
     /// - Plain-text file clips -> file contents
     /// - Other binaries -> filename + size metadata
@@ -48,6 +50,11 @@ public enum ClipMediaReader {
                 return .pdfText(extracted)
             }
             return .text("[PDF contained no extractable text: \(fileURL.lastPathComponent)]")
+        }
+
+        if OfficeDocumentExtractor.supportedExtensions.contains(ext),
+           let extracted = OfficeDocumentExtractor.extract(from: fileURL) {
+            return .documentText(text: extracted.text, format: extracted.format)
         }
 
         if let mime = imageMimeTypes[ext], let data = try? Data(contentsOf: fileURL) {

@@ -6,8 +6,11 @@ public struct ProjectSummary: Sendable, Equatable {
     public var description: String
     public var repo: String?
     public var sectionCount: Int
+    public var sections: [SectionDefinition] = []
     public var inboxCount: Int
     public var totalTokens: Int
+    public var defaultRecipe: ContextPackRecipe
+    public var contextPresets: [String: ContextPackRecipe] = [:]
 
     public init(
         slug: String,
@@ -15,16 +18,22 @@ public struct ProjectSummary: Sendable, Equatable {
         description: String,
         repo: String?,
         sectionCount: Int,
+        sections: [SectionDefinition] = [],
         inboxCount: Int,
-        totalTokens: Int
+        totalTokens: Int,
+        defaultRecipe: ContextPackRecipe = ContextPackRecipe(),
+        contextPresets: [String: ContextPackRecipe] = [:]
     ) {
         self.slug = slug
         self.name = name
         self.description = description
         self.repo = repo
         self.sectionCount = sectionCount
+        self.sections = sections
         self.inboxCount = inboxCount
         self.totalTokens = totalTokens
+        self.defaultRecipe = defaultRecipe
+        self.contextPresets = contextPresets
     }
 }
 
@@ -177,15 +186,18 @@ public final class BinderStore: Sendable {
             let inbox = try listInbox(project: slug)
             let sections = try readAllSections(project: slug, config: config)
             let sectionTokens = sections.values.reduce(0) { $0 + $1.estimatedTokens }
-            let inboxTokens = inbox.reduce(0) { $0 + $1.tokens }
+            let inboxTokens = inbox.reduce(0) { $0 + ($1.contentTokens ?? 0) }
             return ProjectSummary(
                 slug: slug,
                 name: config.name,
                 description: config.description,
                 repo: config.repo,
                 sectionCount: config.sections.count,
+                sections: config.sections,
                 inboxCount: inbox.count,
-                totalTokens: sectionTokens + inboxTokens
+                totalTokens: sectionTokens + inboxTokens,
+                defaultRecipe: config.contextPack,
+                contextPresets: config.contextPresets
             )
         }
     }
@@ -298,6 +310,9 @@ public final class BinderStore: Sendable {
         try BinderUtilities.validateIdentifier(clipID, kind: "clip")
         let fm = FileManager.default
         let attrs = try fm.attributesOfItem(atPath: sourceFileURL.path)
+        guard attrs[.type] as? FileAttributeType == .typeRegular else {
+            throw BinderError.invalidOperation("Only regular files can be attached. Folders are estimate-only.")
+        }
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
 
         var touched: [String] = []
@@ -314,6 +329,7 @@ public final class BinderStore: Sendable {
             storedFileRef = sourceFileURL.standardizedFileURL.path
         }
 
+        let contentTokens = estimator.estimateFile(sourceFileURL)
         let body = "Attached file: \(sourceFileURL.lastPathComponent)\n"
         let clip = Clip(
             id: clipID,
@@ -323,8 +339,9 @@ public final class BinderStore: Sendable {
             sourceURL: nil,
             kind: .file,
             file: storedFileRef,
-            tokens: estimator.estimate(body),
+            tokens: contentTokens ?? 0,
             tokensExact: false,
+            fileContentCounted: contentTokens != nil,
             note: note,
             body: body
         )
@@ -342,6 +359,7 @@ public final class BinderStore: Sendable {
         var clip = try Clip.parse(from: String(contentsOf: url, encoding: .utf8))
         clip.tokens = tokens
         clip.tokensExact = exact
+        if clip.kind == .file { clip.fileContentCounted = true }
         let serialized = try clip.serialize()
         try BinderUtilities.writeAtomically(Data(serialized.utf8), to: url)
         let folder = inArchive ? "archive" : "inbox"
@@ -372,7 +390,10 @@ public final class BinderStore: Sendable {
             }
             clips.append(clip)
         }
-        return clips.sorted { $0.captured > $1.captured }
+        return clips.sorted {
+            if $0.captured != $1.captured { return $0.captured > $1.captured }
+            return $0.id > $1.id
+        }
     }
 
     public func findClipURL(project slug: String, clipID: String, includeArchive: Bool = true) throws -> (url: URL, inArchive: Bool) {
@@ -537,15 +558,20 @@ public final class BinderStore: Sendable {
     public func reorderSections(project slug: String, order: [String]) throws -> String {
         var config = try loadProjectConfig(slug: slug)
         let bySlug = Dictionary(uniqueKeysWithValues: config.sections.map { ($0.slug, $0) })
+        let unknown = order.filter { bySlug[$0] == nil }
+        guard unknown.isEmpty else {
+            let available = config.sections.map(\.slug).joined(separator: ", ")
+            throw BinderError.invalidOperation("Unknown section(s) in reorder_sections: \(unknown.joined(separator: ", ")). Available: \(available)")
+        }
+        var seen = Set<String>()
         var reordered: [SectionDefinition] = []
-        for s in order {
+        for s in order where seen.insert(s).inserted {
             if let def = bySlug[s] {
                 reordered.append(def)
             }
         }
         // Append any existing sections omitted from `order` so nothing is silently lost.
-        let orderedSet = Set(reordered.map(\.slug))
-        for def in config.sections where !orderedSet.contains(def.slug) {
+        for def in config.sections where !seen.contains(def.slug) {
             reordered.append(def)
         }
         config.sections = reordered
@@ -580,22 +606,133 @@ public final class BinderStore: Sendable {
         return [configPath, "\(slug)/sections/\(sectionSlug).md"]
     }
 
-    public func deleteClip(project slug: String, clipID: String) throws -> [String] {
+    /// Resolves a Binder-managed copy strictly inside `<project>/files/`.
+    /// Returns `nil` for external linked paths (e.g., files > 50 MB) or any path outside `files/`
+    /// so Binder never deletes original files outside its own managed storage.
+    public func managedFileURL(project slug: String, fileRef: String?) -> URL? {
+        guard let fileRef, !fileRef.isEmpty,
+              !fileRef.hasPrefix("/"),
+              fileRef.hasPrefix("files/") else {
+            return nil
+        }
+        let filesDir = filesURL(for: slug).standardizedFileURL
+        let candidate = projectURL(for: slug).appendingPathComponent(fileRef).standardizedFileURL
+        guard candidate.path.hasPrefix(filesDir.path + "/") else {
+            return nil
+        }
+        return candidate
+    }
+
+    public func deleteClip(
+        project slug: String,
+        clipID: String,
+        removeManagedFile: Bool = true,
+        stripSectionLinks: Bool = true
+    ) throws -> [String] {
         let (url, inArchive) = try findClipURL(project: slug, clipID: clipID, includeArchive: true)
+        let parsedClip = (try? String(contentsOf: url, encoding: .utf8)).flatMap { try? Clip.parse(from: $0) }
         try FileManager.default.removeItem(at: url)
+
         let folder = inArchive ? "archive" : "inbox"
-        return ["\(slug)/\(folder)/\(url.lastPathComponent)"]
+        var touched = ["\(slug)/\(folder)/\(url.lastPathComponent)"]
+
+        if let clip = parsedClip, clip.kind == .file {
+            if removeManagedFile, let managedURL = managedFileURL(project: slug, fileRef: clip.file),
+               FileManager.default.fileExists(atPath: managedURL.path) {
+                try FileManager.default.removeItem(at: managedURL)
+                touched.append("\(slug)/files/\(managedURL.lastPathComponent)")
+            }
+            if stripSectionLinks {
+                touched.append(contentsOf: try stripFileReferencesFromSections(project: slug, clipID: clip.id, fileRef: clip.file))
+            }
+        }
+        return touched
+    }
+
+    /// Removes a Binder-managed file copy in `<project>/files/` along with its clip record (if any)
+    /// and section links. Never touches files outside `<project>/files/`.
+    public func removeProjectFile(project slug: String, fileURL: URL) throws -> [String] {
+        try BinderUtilities.validateIdentifier(slug, kind: "project")
+        let filesDir = filesURL(for: slug).standardizedFileURL
+        let resolved = fileURL.standardizedFileURL
+        guard resolved.path.hasPrefix(filesDir.path + "/") else {
+            throw BinderError.invalidOperation("Refusing to remove file outside Binder's managed files/ folder.")
+        }
+        let filename = resolved.lastPathComponent
+        let fileRef = "files/\(filename)"
+        var touched: [String] = []
+
+        let matchingClips = ((try? listInbox(project: slug)) ?? []) + ((try? listArchive(project: slug)) ?? [])
+        for clip in matchingClips where clip.file == fileRef {
+            touched.append(contentsOf: try deleteClip(project: slug, clipID: clip.id, removeManagedFile: true, stripSectionLinks: true))
+        }
+
+        if FileManager.default.fileExists(atPath: resolved.path) {
+            try FileManager.default.removeItem(at: resolved)
+            touched.append("\(slug)/\(fileRef)")
+        }
+        touched.append(contentsOf: try stripFileReferencesFromSections(project: slug, clipID: nil, fileRef: fileRef))
+
+        var seen = Set<String>()
+        return touched.filter { seen.insert($0).inserted }
+    }
+
+    /// Moves an archived clip back into `inbox/`.
+    public func restoreClipToInbox(project slug: String, clipID: String) throws -> [String] {
+        let (url, inArchive) = try findClipURL(project: slug, clipID: clipID, includeArchive: true)
+        guard inArchive else { return [] }
+        let fm = FileManager.default
+        try fm.createDirectory(at: inboxURL(for: slug), withIntermediateDirectories: true)
+        let dest = inboxURL(for: slug).appendingPathComponent(url.lastPathComponent)
+        try fm.moveItem(at: url, to: dest)
+        return [
+            "\(slug)/archive/\(url.lastPathComponent)",
+            "\(slug)/inbox/\(url.lastPathComponent)"
+        ]
+    }
+
+    private func stripFileReferencesFromSections(project slug: String, clipID: String?, fileRef: String?) throws -> [String] {
+        guard clipID != nil || fileRef != nil else { return [] }
+        let config = try loadProjectConfig(slug: slug)
+        var touched: [String] = []
+        for def in config.sections {
+            let section = try readSectionFile(project: slug, definition: def)
+            let updated = SectionOperations.removeFileReference(clipID: clipID, fileRef: fileRef, from: section.content)
+            if updated != section.content {
+                let secURL = sectionFileURL(project: slug, section: def.slug)
+                try BinderUtilities.writeAtomically(Data(updated.utf8), to: secURL)
+                touched.append("\(slug)/sections/\(def.slug).md")
+            }
+        }
+        return touched
     }
 
     // MARK: - Context Pack
 
     public func buildContextPack(
         project slug: String,
+        preset: String? = nil,
         budgetOverride: Int? = nil,
         includeOverride: [String]? = nil,
         builtAt: Date = Date()
     ) throws -> ContextPack {
-        let config = try loadProjectConfig(slug: slug)
+        var config = try loadProjectConfig(slug: slug)
+        if let preset {
+            guard let recipe = config.contextPresets[preset] else {
+                throw BinderError.invalidOperation("Unknown context preset '\(preset)'. See list_projects for available names.")
+            }
+            config.contextPack = recipe
+        }
+        if let includeOverride {
+            let validSlugs = Set(config.sections.map(\.slug))
+            let unknown = includeOverride
+                .map { ContextPackInclude.parse($0).slug }
+                .filter { !validSlugs.contains($0) }
+            if !unknown.isEmpty {
+                let available = config.sections.map(\.slug).joined(separator: ", ")
+                throw BinderError.invalidOperation("Unknown section(s) in include: \(unknown.joined(separator: ", ")). Available: \(available)")
+            }
+        }
         let sections = try readAllSections(project: slug, config: config)
         let builder = ContextPackBuilder(estimator: estimator)
         return builder.build(

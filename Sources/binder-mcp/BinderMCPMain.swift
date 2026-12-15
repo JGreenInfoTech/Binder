@@ -20,8 +20,11 @@ struct BinderMCPMain {
                 if !args.isEmpty {
                     rootURL = BinderUtilities.expandPath(args.removeFirst())
                 }
+            case "--version", "-V":
+                print(BinderBuild.current.details)
+                return
             case "--help", "-h":
-                fputs("Usage: binder-mcp [--project <slug>] [--root <path>]\n", stderr)
+                fputs("Usage: binder-mcp [--version] [--project <slug>] [--root <path>]\n", stderr)
                 exit(0)
             default:
                 break

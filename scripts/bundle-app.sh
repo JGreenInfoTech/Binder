@@ -8,6 +8,31 @@ RESOURCES_DIR="$APP_DIR/Contents/Resources"
 
 echo "Building BinderApp and binder-mcp..."
 cd "$ROOT_DIR"
+VERSION=$(cat VERSION)
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Expected a numeric major.minor.patch in VERSION" >&2
+    exit 1
+fi
+
+CHANNEL=Development
+BUILD=1
+COMMIT=""
+BRANCH=""
+if [[ -e .git ]] && COMMIT=$(git rev-parse --verify HEAD); then
+    BUILD=$(git rev-list --count HEAD)
+    BRANCH=$(git symbolic-ref --quiet --short HEAD || echo "Detached HEAD")
+    # Branch names may contain XML metacharacters.
+    BRANCH=$(printf '%s' "$BRANCH" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+    if [[ -n "$(git status --porcelain)" ]]; then
+        CHANNEL="Modified"
+    elif git tag --points-at HEAD -l "v$VERSION" | grep -q .; then
+        CHANNEL=Stable
+    else
+        CHANNEL=Beta
+    fi
+fi
+BUILT_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+
 swift build -c release --product BinderApp
 swift build -c release --product binder-mcp
 
@@ -27,7 +52,7 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_DIR/BinderApp" "$MACOS_DIR/Binder"
 cp "$BIN_DIR/binder-mcp" "$MACOS_DIR/binder-mcp"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -45,9 +70,17 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$BUILD</string>
+    <key>BinderChannel</key>
+    <string>$CHANNEL</string>
+    <key>BinderCommit</key>
+    <string>$COMMIT</string>
+    <key>BinderBranch</key>
+    <string>$BRANCH</string>
+    <key>BinderBuiltAt</key>
+    <string>$BUILT_AT</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -135,5 +168,5 @@ if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 fi
 
-echo "Bundled: $APP_DIR"
+echo "Bundled Binder $VERSION $CHANNEL (build $BUILD, ${COMMIT:0:7}) at $APP_DIR"
 echo "Run with: open \"$APP_DIR\""

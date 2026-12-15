@@ -14,3 +14,5 @@ jobs:
         run: swift build
       - name: Run BinderCoreTests
         run: swift run BinderCoreTests
+      - name: Verify MCP context delivery and activity
+        run: python3 Tests/mcp_activity.py "$(swift build --show-bin-path)/binder-mcp"

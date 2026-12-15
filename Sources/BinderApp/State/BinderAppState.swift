@@ -19,6 +19,7 @@ final class BinderAppState {
     var selectedProjectSlug: String?
     var selectedProjectConfig: ProjectConfig?
     var inboxClips: [Clip] = []
+    var archivedClips: [Clip] = []
     var sections: [SectionContent] = []
     var projectFiles: [URL] = []
     private(set) var historyRevision = 0
@@ -206,6 +207,7 @@ final class BinderAppState {
         guard let slug = requestedSlug else {
             selectedProjectConfig = nil
             inboxClips = []
+            archivedClips = []
             sections = []
             projectFiles = []
             historyCommits = nil
@@ -214,6 +216,7 @@ final class BinderAppState {
         do {
             let config = try store.loadProjectConfig(slug: slug)
             let inbox = try store.listInbox(project: slug)
+            let archive = try store.listArchive(project: slug)
             let map = try store.readAllSections(project: slug, config: config)
             let loadedSections = config.sections.compactMap { map[$0.slug] }
             let files: [URL]
@@ -234,6 +237,7 @@ final class BinderAppState {
             selectedProjectSlug = slug
             selectedProjectConfig = config
             inboxClips = inbox
+            archivedClips = archive
             sections = loadedSections
             projectFiles = files
             historyCommits = nil
@@ -295,7 +299,7 @@ final class BinderAppState {
                               let data = try? Data(contentsOf: fileURL) {
                         exact = try await counter.countMedia(data: data, mimeType: mime, isPDF: false)
                     } else {
-                        exact = try await counter.countText(clip.body)
+                        return // The attachment label does not measure its contents.
                     }
                 } else {
                     exact = try await counter.countText(clip.body)
@@ -432,10 +436,77 @@ final class BinderAppState {
         }
     }
 
+    func organize(project: String, ids: [String], section: String?) -> Bool {
+        guard selectedProjectSlug == project else { return false }
+        do {
+            try ProposalApplier(store: store, git: git).organizeInbox(project: project, ids: ids, section: section)
+            externalEditWatcher.refreshBaseline()
+            refreshAll()
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            refreshAll()
+            return false
+        }
+    }
+
     func fileClip(project slug: String, clipID: String, intoSection sectionSlug: String) {
         do {
             let touched = try store.fileClip(project: slug, clipID: clipID, intoSection: sectionSlug)
             _ = try git.commit(paths: touched, actor: "user", reason: "File clip \(clipID) into \(sectionSlug)")
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
+            refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func removeClips(project slug: String, ids: [String]) -> Bool {
+        guard !ids.isEmpty else { return false }
+        do {
+            var touched: [String] = []
+            for id in ids {
+                touched.append(contentsOf: try store.deleteClip(project: slug, clipID: id))
+            }
+            var seen = Set<String>()
+            let uniqueTouched = touched.filter { seen.insert($0).inserted }
+            if !uniqueTouched.isEmpty {
+                let label = ids.count == 1 ? "clip \(ids[0])" : "\(ids.count) clips"
+                _ = try git.commit(paths: uniqueTouched, actor: "user", reason: "Remove \(label) from \(slug)")
+            }
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
+            refreshAll()
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            refreshAll()
+            return false
+        }
+    }
+
+    func removeProjectFile(project slug: String, fileURL: URL) {
+        do {
+            let touched = try store.removeProjectFile(project: slug, fileURL: fileURL)
+            if !touched.isEmpty {
+                _ = try git.commit(paths: touched, actor: "user", reason: "Remove \(fileURL.lastPathComponent) from \(slug)")
+            }
+            externalEditWatcher.refreshBaseline()
+            reindexProjectInBackground(slug)
+            refreshAll()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func restoreArchivedClip(project slug: String, clipID: String) {
+        do {
+            let touched = try store.restoreClipToInbox(project: slug, clipID: clipID)
+            if !touched.isEmpty {
+                _ = try git.commit(paths: touched, actor: "user", reason: "Restore clip \(clipID) to inbox")
+            }
             externalEditWatcher.refreshBaseline()
             reindexProjectInBackground(slug)
             refreshAll()
@@ -455,7 +526,8 @@ final class BinderAppState {
             do {
                 _ = try git.commit(paths: [path], actor: "user", reason: "Edit \(sectionSlug)")
             } catch {
-                lastError = "Section saved locally, but Git could not record it. \(error.localizedDescription)"
+                commitScheduler.enqueue(project: slug, paths: [path])
+                lastError = "Section saved locally. Binder will retry while open, or use History → Sync Now. \(error.localizedDescription)"
             }
             externalEditWatcher.refreshBaseline()
             reindexProjectInBackground(slug)

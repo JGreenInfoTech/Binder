@@ -34,7 +34,7 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
     case addClip(text: String, source: String?, note: String?)
     case fileClip(clipID: String, section: String, position: String?)
     case archiveClips(clipIDs: [String])
-    case createSection(title: String, after: String?)
+    case createSection(title: String, after: String?, style: SectionStyle? = nil, content: String? = nil)
     case updateSection(section: String, baseVersion: String, content: String?, edits: [SectionEdit]?)
     case reorderSections(order: [String])
     case delete(target: DeleteTarget, baseVersion: String?)
@@ -73,7 +73,7 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
         case text, source, note
         case clipID = "clip_id"
         case clipIDs = "clip_ids"
-        case section, position, title, after
+        case section, position, title, after, style
         case baseVersion = "base_version"
         case content, edits, order, target
     }
@@ -99,7 +99,9 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
         case "create_section":
             self = .createSection(
                 title: try c.decode(String.self, forKey: .title),
-                after: try c.decodeIfPresent(String.self, forKey: .after)
+                after: try c.decodeIfPresent(String.self, forKey: .after),
+                style: try c.decodeIfPresent(SectionStyle.self, forKey: .style),
+                content: try c.decodeIfPresent(String.self, forKey: .content)
             )
         case "update_section":
             self = .updateSection(
@@ -138,9 +140,11 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
             try c.encodeIfPresent(position, forKey: .position)
         case .archiveClips(let clipIDs):
             try c.encode(clipIDs, forKey: .clipIDs)
-        case .createSection(let title, let after):
+        case .createSection(let title, let after, let style, let content):
             try c.encode(title, forKey: .title)
             try c.encodeIfPresent(after, forKey: .after)
+            try c.encodeIfPresent(style, forKey: .style)
+            try c.encodeIfPresent(content, forKey: .content)
         case .updateSection(let section, let baseVersion, let content, let edits):
             try c.encode(section, forKey: .section)
             try c.encode(baseVersion, forKey: .baseVersion)
@@ -190,6 +194,23 @@ public enum ProposalStatus: String, Codable, Sendable, Equatable {
     case failed
 }
 
+public struct CreatedSectionInfo: Codable, Sendable, Equatable {
+    public var slug: String
+    public var title: String
+    public var baseVersion: String
+
+    private enum CodingKeys: String, CodingKey {
+        case slug, title
+        case baseVersion = "base_version"
+    }
+
+    public init(slug: String, title: String, baseVersion: String) {
+        self.slug = slug
+        self.title = title
+        self.baseVersion = baseVersion
+    }
+}
+
 public struct ProposalResult: Codable, Sendable, Equatable {
     public var id: String
     public var status: ProposalStatus
@@ -197,6 +218,8 @@ public struct ProposalResult: Codable, Sendable, Equatable {
     public var commitHash: String?
     public var decidedAt: Date
     public var error: String?
+    public var createdClips: [String]?
+    public var createdSections: [CreatedSectionInfo]?
 
     public init(
         id: String,
@@ -204,7 +227,9 @@ public struct ProposalResult: Codable, Sendable, Equatable {
         note: String? = nil,
         commitHash: String? = nil,
         decidedAt: Date = Date(),
-        error: String? = nil
+        error: String? = nil,
+        createdClips: [String]? = nil,
+        createdSections: [CreatedSectionInfo]? = nil
     ) {
         self.id = id
         self.status = status
@@ -212,6 +237,8 @@ public struct ProposalResult: Codable, Sendable, Equatable {
         self.commitHash = commitHash
         self.decidedAt = decidedAt
         self.error = error
+        self.createdClips = createdClips
+        self.createdSections = createdSections
     }
 }
 
@@ -255,12 +282,31 @@ public enum PolicyDecision: Sendable, Equatable {
     case requireReview(PolicyLevel)
 }
 
+public struct TrustGrant: Sendable, Equatable, Identifiable {
+    public var id: String { "\(agent)::\(project)::\(opName)" }
+    public var agent: String
+    public var project: String
+    public var opName: String
+    public var expiresAt: Date
+
+    public init(agent: String, project: String, opName: String, expiresAt: Date) {
+        self.agent = agent
+        self.project = project
+        self.opName = opName
+        self.expiresAt = expiresAt
+    }
+
+    public func remainingSeconds(from now: Date = Date()) -> Int {
+        max(0, Int(ceil(expiresAt.timeIntervalSince(now))))
+    }
+}
+
 /// Pure, testable policy engine managing project-scoped 1-hour trust windows and auto-applied clip burst limits.
 public struct ProposalPolicyEngine: Sendable {
     public let clipBurstLimit: Int
     public let trustDuration: TimeInterval
     private var recentAutoClipTimestamps: [String: [Date]] = [:]
-    private var trustWindows: [String: Date] = [:]
+    private var trustWindows: [String: TrustGrant] = [:]
 
     public init(clipBurstLimit: Int = 20, trustDuration: TimeInterval = 3600) {
         self.clipBurstLimit = clipBurstLimit
@@ -297,8 +343,37 @@ public struct ProposalPolicyEngine: Sendable {
         guard policy == .ask else { return }
         let expiry = now.addingTimeInterval(trustDuration)
         for op in request.ops {
-            trustWindows[trustKey(agent: request.agent, project: request.project, opName: op.opName)] = expiry
+            let grant = TrustGrant(agent: request.agent, project: request.project, opName: op.opName, expiresAt: expiry)
+            trustWindows[grant.id] = grant
         }
+    }
+
+    public func activeTrustGrants(forProject project: String? = nil, now: Date = Date()) -> [TrustGrant] {
+        trustWindows.values
+            .filter { grant in
+                grant.expiresAt > now && (project == nil || grant.project == project)
+            }
+            .sorted { lhs, rhs in
+                if lhs.project != rhs.project { return lhs.project < rhs.project }
+                if lhs.agent != rhs.agent { return lhs.agent < rhs.agent }
+                return lhs.opName < rhs.opName
+            }
+    }
+
+    public mutating func revokeTrust(id: String) {
+        trustWindows.removeValue(forKey: id)
+    }
+
+    public mutating func revokeAllTrust(forProject project: String? = nil) {
+        if let project {
+            trustWindows = trustWindows.filter { $0.value.project != project }
+        } else {
+            trustWindows.removeAll()
+        }
+    }
+
+    public mutating func pruneExpiredTrust(now: Date = Date()) {
+        trustWindows = trustWindows.filter { $0.value.expiresAt > now }
     }
 
     public mutating func recordApplied(_ request: ProposalRequest, now: Date = Date()) {
@@ -313,8 +388,8 @@ public struct ProposalPolicyEngine: Sendable {
     public func isTrusted(request: ProposalRequest, now: Date = Date()) -> Bool {
         guard !request.ops.isEmpty else { return false }
         return request.ops.allSatisfy { op in
-            if let expiry = trustWindows[trustKey(agent: request.agent, project: request.project, opName: op.opName)] {
-                return expiry > now
+            if let grant = trustWindows[trustKey(agent: request.agent, project: request.project, opName: op.opName)] {
+                return grant.expiresAt > now
             }
             return false
         }

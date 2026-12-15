@@ -72,6 +72,15 @@ public enum BinderUtilities {
         return formatter.string(from: date)
     }
 
+    /// Formats a Date as UTC ISO-8601 with fractional seconds (`2026-12-13T22:32:08.123Z`)
+    /// so back-to-back clips captured within the same second preserve strict ordering.
+    public static func formatISO8601Fractional(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date)
+    }
+
     /// Parses an ISO-8601 timestamp (with or without fractional seconds).
     public static func parseISO8601(_ string: String) -> Date? {
         let withFrac = ISO8601DateFormatter()
@@ -123,5 +132,51 @@ public enum BinderUtilities {
     public static func expandPath(_ path: String) -> URL {
         let expanded = (path as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded).standardizedFileURL
+    }
+
+    /// Formats a Swift `DecodingError` into an actionable message with field paths instead of
+    /// Foundation's generic "The data couldn't be read..." string.
+    public static func describeDecodingError(_ error: DecodingError, rootLabel: String = "ops") -> String {
+        func formatPath(_ codingPath: [CodingKey]) -> String {
+            var result = rootLabel
+            for key in codingPath {
+                if let idx = key.intValue {
+                    result += "[\(idx)]"
+                } else {
+                    result += result.isEmpty ? key.stringValue : ".\(key.stringValue)"
+                }
+            }
+            return result
+        }
+
+        switch error {
+        case .keyNotFound(let key, let ctx):
+            let path = formatPath(ctx.codingPath)
+            return "Invalid \(path): missing required field '\(key.stringValue)'"
+        case .typeMismatch(let expectedType, let ctx):
+            let path = formatPath(ctx.codingPath)
+            return "Invalid \(path): expected \(expectedType) (\(ctx.debugDescription))"
+        case .valueNotFound(let expectedType, let ctx):
+            let path = formatPath(ctx.codingPath)
+            return "Invalid \(path): null value for required \(expectedType)"
+        case .dataCorrupted(let ctx):
+            let path = formatPath(ctx.codingPath)
+            return "Invalid \(path): \(ctx.debugDescription)"
+        @unknown default:
+            return error.localizedDescription
+        }
+    }
+
+    /// Returns a normalized `http://` or `https://` URL string if `raw` is a valid web URL, otherwise `nil`.
+    public static func parseWebURL(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }

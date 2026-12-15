@@ -111,6 +111,10 @@ final class MenuBarController: NSObject {
         self.quietModeMenuItem = quietItem
         menu.addItem(quietItem)
 
+        let aboutItem = NSMenuItem(title: "About Binder", action: #selector(handleAbout), keyEquivalent: "")
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -127,6 +131,7 @@ final class MenuBarController: NSObject {
     @objc private func handleCapture() { onCapture() }
     @objc private func handleOpenMain() { onOpenMainWindow() }
     @objc private func handleOpenReview() { onOpenReviewPanel() }
+    @objc private func handleAbout() { AboutBinder.show() }
     @objc private func handleOpenSettings() { onOpenSettings() }
 
     @objc private func handleToggleQuiet() {

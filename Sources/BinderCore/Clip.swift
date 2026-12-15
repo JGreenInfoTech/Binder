@@ -16,6 +16,11 @@ public struct Clip: Sendable, Equatable {
     public var file: String?
     public var tokens: Int
     public var tokensExact: Bool
+    // Older file clips counted their attachment label, sometimes even with tokens_exact.
+    public var fileContentCounted: Bool?
+    public var contentTokens: Int? {
+        kind == .text || fileContentCounted == true ? tokens : nil
+    }
     public var note: String?
     public var body: String
 
@@ -34,6 +39,7 @@ public struct Clip: Sendable, Equatable {
         file: String? = nil,
         tokens: Int = 0,
         tokensExact: Bool = false,
+        fileContentCounted: Bool? = nil,
         note: String? = nil,
         body: String
     ) {
@@ -46,6 +52,7 @@ public struct Clip: Sendable, Equatable {
         self.file = file
         self.tokens = tokens
         self.tokensExact = tokensExact
+        self.fileContentCounted = fileContentCounted
         self.note = note
         self.body = body
     }
@@ -60,13 +67,14 @@ public struct Clip: Sendable, Equatable {
         var file: String?
         var tokens: Int
         var tokens_exact: Bool
+        var file_content_counted: Bool?
         var note: String?
     }
 
     public func serialize() throws -> String {
         let raw = RawFrontmatter(
             id: id,
-            captured: BinderUtilities.formatISO8601(captured),
+            captured: BinderUtilities.formatISO8601Fractional(captured),
             source_app: sourceApp,
             source_title: sourceTitle,
             source_url: sourceURL,
@@ -74,6 +82,7 @@ public struct Clip: Sendable, Equatable {
             file: file,
             tokens: tokens,
             tokens_exact: tokensExact,
+            file_content_counted: fileContentCounted,
             note: note
         )
         let encoder = YAMLEncoder()
@@ -122,6 +131,7 @@ public struct Clip: Sendable, Equatable {
             file: raw.file,
             tokens: raw.tokens,
             tokensExact: raw.tokens_exact,
+            fileContentCounted: raw.file_content_counted,
             note: raw.note,
             body: bodyPart
         )

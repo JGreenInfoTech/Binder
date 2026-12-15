@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var axTrusted: Bool = AccessibilityHelper.isTrusted
     @State private var captureCombo: HotKeyCombo
     @State private var openBinderCombo: HotKeyCombo
+    @State private var showActivity = false
     @State private var cliInstallStatus: String?
     @State private var apiKeyInput: String = ""
     @State private var hasStoredAPIKey: Bool = false
@@ -20,6 +21,16 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack {
+                    Text("Binder " + BinderBuild.current.label)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("About Binder") { AboutBinder.show() }
+                }
+            }
+
             Section("Shortcuts & Capture") {
                 HStack {
                     Text("Capture Selection")
@@ -129,6 +140,38 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
 
+                Button("Agent Activity & Privacy…") { showActivity = true }
+
+                let activeGrants = appState.proposalWatcher.activeTrustGrants
+                if !activeGrants.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Active 1-Hour Approvals (\(activeGrants.count))")
+                                .font(BinderTheme.bodyFont.weight(.medium))
+                            Spacer()
+                            Button("Revoke All") {
+                                appState.proposalWatcher.revokeAllTrust()
+                            }
+                            .controlSize(.small)
+                        }
+                        ForEach(activeGrants) { grant in
+                            HStack {
+                                Text("\(grant.agent) · \(grant.opName) in \(grant.project) (\(max(1, grant.remainingSeconds() / 60))m left)")
+                                    .font(BinderTheme.captionFont)
+                                    .foregroundStyle(BinderTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button("Revoke") {
+                                    appState.proposalWatcher.revokeTrust(id: grant.id)
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Command-Line MCP Helper")
@@ -146,6 +189,9 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showActivity) {
+            ActivitySheet(project: nil, log: AgentActivityLog(store: appState.store))
+        }
         .frame(width: 500, height: 500)
         .onAppear {
             axTrusted = AccessibilityHelper.isTrusted

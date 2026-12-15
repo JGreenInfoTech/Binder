@@ -170,6 +170,8 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// Read metadata before another build can replace the bundle on disk.
+_ = BinderBuild.current
 let app = NSApplication.shared
 let delegate = BinderAppDelegate()
 app.delegate = delegate

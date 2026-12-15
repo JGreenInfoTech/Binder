@@ -22,6 +22,7 @@ final class ProposalWatcher {
 
     var pendingItems: [PendingProposalItem] = []
     var allRecords: [ProposalRecord] = []
+    var activeTrustGrants: [TrustGrant] = []
 
     var onStoreMutated: (() -> Void)?
     var onPendingCountChanged: ((Int) -> Void)?
@@ -76,6 +77,7 @@ final class ProposalWatcher {
     }
 
     func scanNow() {
+        syncActiveTrustGrants()
         let pendingRequests = (try? queue.listPendingRequests()) ?? []
         var sawNewReviewItem = false
 
@@ -111,6 +113,28 @@ final class ProposalWatcher {
         }
     }
 
+    func activeTrustGrants(forProject slug: String) -> [TrustGrant] {
+        activeTrustGrants.filter { $0.project == slug }
+    }
+
+    func revokeTrust(id: String) {
+        policyEngine.revokeTrust(id: id)
+        syncActiveTrustGrants()
+    }
+
+    func revokeAllTrust(forProject slug: String? = nil) {
+        policyEngine.revokeAllTrust(forProject: slug)
+        syncActiveTrustGrants()
+    }
+
+    private func syncActiveTrustGrants(now: Date = Date()) {
+        policyEngine.pruneExpiredTrust(now: now)
+        let latest = policyEngine.activeTrustGrants(now: now)
+        if latest != activeTrustGrants {
+            activeTrustGrants = latest
+        }
+    }
+
     // MARK: - Review Decisions
 
     func approve(
@@ -124,6 +148,7 @@ final class ProposalWatcher {
 
         if trustForOneHour {
             policyEngine.grantTrust(for: item.request, policy: item.policy)
+            syncActiveTrustGrants()
         }
 
         pendingItems.remove(at: idx)
@@ -251,7 +276,6 @@ final class ProposalWatcher {
             try? queue.writeResult(ProposalResult(
                 id: record.id,
                 status: .stale,
-                note: preview.staleReason,
                 error: preview.staleReason
             ))
             refreshAllRecordsAsync()
@@ -311,7 +335,6 @@ final class ProposalWatcher {
             try? queue.writeResult(ProposalResult(
                 id: req.id,
                 status: .stale,
-                note: preview.staleReason,
                 decidedAt: now,
                 error: preview.staleReason
             ))

@@ -81,10 +81,17 @@ public struct ContextPackInclude: Sendable, Equatable {
 public struct ContextPackRecipe: Codable, Sendable, Equatable {
     public var budget: Int
     public var include: [String]
+    public var whenToUse: String?
 
-    public init(budget: Int = 8000, include: [String] = ["overview", "decisions(last 10)", "architecture", "open-questions"]) {
+    private enum CodingKeys: String, CodingKey {
+        case budget, include
+        case whenToUse = "when_to_use"
+    }
+
+    public init(budget: Int = 8000, include: [String] = ["overview", "decisions(last 10)", "architecture", "open-questions"], whenToUse: String? = nil) {
         self.budget = budget
         self.include = include
+        self.whenToUse = whenToUse
     }
 
     public var parsedIncludes: [ContextPackInclude] {
@@ -158,6 +165,7 @@ public struct ProjectConfig: Sendable, Equatable {
     public var preciseTokenCounting: Bool?
     public var sections: [SectionDefinition]
     public var contextPack: ContextPackRecipe
+    public var contextPresets: [String: ContextPackRecipe]
     public var policies: ProjectPolicies
 
     public init(
@@ -167,6 +175,7 @@ public struct ProjectConfig: Sendable, Equatable {
         preciseTokenCounting: Bool? = nil,
         sections: [SectionDefinition] = ProjectConfig.defaultSections,
         contextPack: ContextPackRecipe = ContextPackRecipe(),
+        contextPresets: [String: ContextPackRecipe] = [:],
         policies: ProjectPolicies = ProjectPolicies()
     ) {
         self.name = name
@@ -175,6 +184,7 @@ public struct ProjectConfig: Sendable, Equatable {
         self.preciseTokenCounting = preciseTokenCounting
         self.sections = sections
         self.contextPack = contextPack
+        self.contextPresets = contextPresets
         self.policies = policies
     }
 
@@ -193,6 +203,7 @@ public struct ProjectConfig: Sendable, Equatable {
         var precise_token_counting: Bool?
         var sections: [SectionDefinition]
         var context_pack: ContextPackRecipe?
+        var context_presets: [String: ContextPackRecipe]?
         var policies: [String: String]?
     }
 
@@ -212,6 +223,7 @@ public struct ProjectConfig: Sendable, Equatable {
             preciseTokenCounting: raw.precise_token_counting,
             sections: raw.sections,
             contextPack: raw.context_pack ?? ContextPackRecipe(),
+            contextPresets: raw.context_presets ?? [:],
             policies: policies
         )
     }
@@ -224,6 +236,7 @@ public struct ProjectConfig: Sendable, Equatable {
             precise_token_counting: preciseTokenCounting,
             sections: sections,
             context_pack: contextPack,
+            context_presets: contextPresets.isEmpty ? nil : contextPresets,
             policies: policies.toRawDictionary()
         )
         let encoder = YAMLEncoder()

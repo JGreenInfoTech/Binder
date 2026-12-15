@@ -14,6 +14,9 @@ struct CapturePanelView: View {
     @State private var fromClipboardFallback: Bool
     @State private var secretWarning: String?
     @State private var attachedFileURL: URL?
+    @State private var isFolder: Bool
+    @State private var estimateLabel: String?
+    @State private var folderDetails: String?
     @State private var attachedImageData: Data?
 
     @State private var projectQuery: String = ""
@@ -43,7 +46,9 @@ struct CapturePanelView: View {
         _sourceTitle = State(initialValue: initialCapture?.sourceTitle)
         _fromClipboardFallback = State(initialValue: initialCapture?.fromClipboardFallback ?? false)
         _secretWarning = State(initialValue: initialCapture?.secretWarning)
-        _attachedFileURL = State(initialValue: initialFileURL ?? initialCapture?.fileURL)
+        let fileURL = initialFileURL ?? initialCapture?.fileURL
+        _attachedFileURL = State(initialValue: fileURL)
+        _isFolder = State(initialValue: fileURL.map { Self.directory($0) } ?? false)
         _attachedImageData = State(initialValue: initialCapture?.imageData)
         _showSectionPicker = State(initialValue: appState.alwaysShowSectionPicker)
         _selectedProjectSlug = State(initialValue: appState.orderedProjectsForPicker.first?.slug)
@@ -74,14 +79,36 @@ struct CapturePanelView: View {
         attachedFileURL != nil || attachedImageData != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var estimatedTokens: Int {
-        if attachedImageData != nil {
-            return 250 // rough visual token placeholder
+    private static func directory(_ url: URL) -> Bool {
+        url.hasDirectoryPath || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+
+    private var tokenLabel: String {
+        if attachedImageData != nil { return "Tokens unavailable" }
+        if attachedFileURL != nil { return estimateLabel ?? "Counting…" }
+        return "~\(appState.store.estimator.estimate(text).formatted()) tok"
+    }
+
+    private func countAttachment() async {
+        guard let url = attachedFileURL else { return }
+        let estimator = appState.store.estimator
+        let folder = isFolder
+        let worker = Task.detached(priority: .utility) { () -> (Int?, String?) in
+            guard folder else { return (estimator.estimateFile(url), nil) }
+            guard let result = try? estimator.estimateFolder(url) else {
+                return (nil, "Could not read this folder.")
+            }
+            return (result.counted > 0 ? result.tokens : nil,
+                    "\(result.counted.formatted()) files counted · \(result.skipped.formatted()) items skipped")
         }
-        if let fileURL = attachedFileURL {
-            return appState.store.estimator.estimate(fileURL.lastPathComponent)
+        let (tokens, details) = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
         }
-        return appState.store.estimator.estimate(text)
+        guard !Task.isCancelled, url == attachedFileURL else { return }
+        estimateLabel = tokens.map { "~\($0.formatted()) tok" } ?? "Tokens unavailable"
+        folderDetails = details
     }
 
     private var previewLines: String {
@@ -102,13 +129,19 @@ struct CapturePanelView: View {
 
             contentPreview
 
-            projectPickerBlock
-
-            if showSectionPicker, !activeSections.isEmpty {
-                sectionPickerRow
+            if isFolder {
+                Text(folderDetails ?? "Scanning readable text files…")
+                Text("Local estimate only. No files are imported. Hidden files, common build folders and unsupported formats are excluded.")
+                    .font(BinderTheme.captionFont)
+                    .foregroundStyle(BinderTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                projectPickerBlock
+                if showSectionPicker, !activeSections.isEmpty {
+                    sectionPickerRow
+                }
+                noteField
             }
-
-            noteField
 
             if let captureError {
                 Text(captureError)
@@ -116,7 +149,14 @@ struct CapturePanelView: View {
                     .foregroundStyle(BinderTheme.warningText)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            footerHints
+            if isFolder {
+                HStack {
+                    Spacer()
+                    Button("Done") { onDismiss() }.keyboardShortcut(.defaultAction)
+                }
+            } else {
+                footerHints
+            }
         }
         .padding(BinderTheme.spacingLG)
         .frame(width: BinderTheme.capturePanelWidth)
@@ -133,6 +173,7 @@ struct CapturePanelView: View {
         } message: {
             Text(savedWarning ?? "")
         }
+        .task(id: attachedFileURL) { await countAttachment() }
         .onAppear {
             focusedField = .projectFilter
             if selectedSectionSlug == nil {
@@ -152,7 +193,7 @@ struct CapturePanelView: View {
         HStack(spacing: BinderTheme.spacingSM) {
             Image(systemName: attachedImageData != nil ? "photo.fill" : (attachedFileURL != nil ? "doc.fill" : "paperclip"))
                 .foregroundStyle(BinderTheme.accent)
-            Text(attachedImageData != nil ? "Image to Binder" : (attachedFileURL != nil ? "File to Binder" : "Clip to Binder"))
+            Text(isFolder ? "Folder estimate" : attachedImageData != nil ? "Image to Binder" : (attachedFileURL != nil ? "File to Binder" : "Clip to Binder"))
                 .font(BinderTheme.titleFont)
 
             if let app = sourceApp, attachedFileURL == nil {
@@ -169,7 +210,8 @@ struct CapturePanelView: View {
 
             Spacer()
 
-            Text("~\(estimatedTokens) tok")
+            Text(tokenLabel)
+                .help("Offline estimates cover supported UTF-8 text and source files up to 5 MiB each. For Excel, export sheets as CSV or TSV.")
                 .font(BinderTheme.badgeFont)
                 .foregroundStyle(BinderTheme.textSecondary)
                 .padding(.horizontal, 7)
@@ -379,7 +421,7 @@ struct CapturePanelView: View {
     }
 
     private func submit(section: String?) {
-        guard let slug = activeProjectSlug, hasPayload, savedWarning == nil else { return }
+        guard !isFolder, let slug = activeProjectSlug, hasPayload, savedWarning == nil else { return }
         do {
             let outcome: BinderAppState.CaptureOutcome
             if let data = attachedImageData {
@@ -421,6 +463,11 @@ struct CapturePanelView: View {
             }
             if let url {
                 Task { @MainActor in
+                    guard url != self.attachedFileURL else { return }
+                    self.attachedImageData = nil
+                    self.estimateLabel = nil
+                    self.folderDetails = nil
+                    self.isFolder = Self.directory(url)
                     self.attachedFileURL = url
                 }
             }

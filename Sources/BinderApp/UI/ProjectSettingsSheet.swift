@@ -10,6 +10,7 @@ struct ProjectSettingsSheet: View {
     @State private var name: String
     @State private var description: String
     @State private var repo: String
+    @State private var guidance: String
     @State private var budgetText: String
     @State private var includeText: String
     @State private var allowPreciseTokens: Bool
@@ -32,6 +33,7 @@ struct ProjectSettingsSheet: View {
         _name = State(initialValue: config.name)
         _description = State(initialValue: config.description)
         _repo = State(initialValue: config.repo ?? "")
+        _guidance = State(initialValue: config.contextPack.whenToUse ?? "")
         _budgetText = State(initialValue: String(config.contextPack.budget))
         _includeText = State(initialValue: config.contextPack.include.joined(separator: ", "))
         _allowPreciseTokens = State(initialValue: config.preciseTokenCounting ?? true)
@@ -57,10 +59,24 @@ struct ProjectSettingsSheet: View {
                 }
 
                 Section("Context Pack Recipe") {
-                    TextField("Default budget (tokens)", text: $budgetText)
-                        .font(BinderTheme.monoFont)
-                    TextField("Include (comma-separated, e.g. overview, decisions(last 10))", text: $includeText)
-                        .font(BinderTheme.monoFont)
+                    TextField("When to use (optional)", text: $guidance)
+                    LabeledContent("Default budget (tokens)") {
+                        TextField("8000", text: $budgetText)
+                            .labelsHidden()
+                            .font(BinderTheme.monoFont)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 110)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Include sections")
+                        TextField("overview, decisions(last 10)", text: $includeText)
+                            .labelsHidden()
+                            .font(BinderTheme.monoFont)
+                        Text("Comma-separated section specs, e.g. overview, decisions(last 10), architecture")
+                            .font(BinderTheme.captionFont)
+                            .foregroundStyle(BinderTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 Section("Agent Proposal Policies") {
@@ -74,6 +90,38 @@ struct ProjectSettingsSheet: View {
                             Text("Always Ask").tag(PolicyLevel.alwaysAsk)
                         }
                         .pickerStyle(.segmented)
+                    }
+                }
+
+                let activeGrants = appState.proposalWatcher.activeTrustGrants(forProject: projectSlug)
+                if !activeGrants.isEmpty {
+                    Section {
+                        ForEach(activeGrants) { grant in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(grant.agent) · \(grant.opName)")
+                                        .font(BinderTheme.bodyFont.weight(.medium))
+                                    Text("Auto-approves until \(grant.expiresAt.formatted(date: .omitted, time: .shortened)) (\(max(1, grant.remainingSeconds() / 60))m left)")
+                                        .font(BinderTheme.captionFont)
+                                        .foregroundStyle(BinderTheme.textSecondary)
+                                }
+                                Spacer()
+                                Button("Revoke") {
+                                    appState.proposalWatcher.revokeTrust(id: grant.id)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("Active 1-Hour Approvals")
+                            Spacer()
+                            Button("Revoke All") {
+                                appState.proposalWatcher.revokeAllTrust(forProject: projectSlug)
+                            }
+                            .buttonStyle(.link)
+                            .font(BinderTheme.captionFont)
+                        }
                     }
                 }
             }
@@ -104,6 +152,8 @@ struct ProjectSettingsSheet: View {
         next.repo = cleanRepo.isEmpty ? nil : cleanRepo
         next.preciseTokenCounting = allowPreciseTokens ? nil : false
 
+        let hint = guidance.trimmingCharacters(in: .whitespacesAndNewlines)
+        next.contextPack.whenToUse = hint.isEmpty ? nil : hint
         if let budget = Int(budgetText.trimmingCharacters(in: .whitespacesAndNewlines)), budget >= 100 {
             next.contextPack.budget = budget
         }

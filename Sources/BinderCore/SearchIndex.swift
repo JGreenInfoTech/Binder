@@ -94,16 +94,19 @@ public final class SQLiteSearchIndex: Sendable {
 
             for slug in try store.listProjectSlugs() {
                 guard let sections = try? store.readAllSections(project: slug) else { continue }
+                let filedClipIDs = Self.extractFiledClipIDs(from: sections)
                 for (_, section) in sections {
                     insert(project: slug, kind: "section", id: section.slug, title: section.title, body: section.content)
                 }
                 for clip in (try? store.listInbox(project: slug)) ?? [] {
-                    let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                    let title = clip.sourceTitle ?? clip.sourceURL ?? clip.sourceApp ?? clip.id
                     let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
                     insert(project: slug, kind: "inbox", id: clip.id, title: title, body: body)
                 }
                 for clip in (try? store.listArchive(project: slug)) ?? [] {
-                    let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                    // Avoid duplicate archive hits when a text clip is already embedded verbatim in a section.
+                    if clip.kind == .text && filedClipIDs.contains(clip.id) { continue }
+                    let title = clip.sourceTitle ?? clip.sourceURL ?? clip.sourceApp ?? clip.id
                     let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
                     insert(project: slug, kind: "archive", id: clip.id, title: title, body: body)
                 }
@@ -147,18 +150,19 @@ public final class SQLiteSearchIndex: Sendable {
                 sqlite3_step(stmt)
             }
 
-            if let sections = try? store.readAllSections(project: slug) {
-                for (_, section) in sections {
-                    insert(kind: "section", id: section.slug, title: section.title, body: section.content)
-                }
+            let sections = (try? store.readAllSections(project: slug)) ?? [:]
+            let filedClipIDs = Self.extractFiledClipIDs(from: sections)
+            for (_, section) in sections {
+                insert(kind: "section", id: section.slug, title: section.title, body: section.content)
             }
             for clip in (try? store.listInbox(project: slug)) ?? [] {
-                let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                let title = clip.sourceTitle ?? clip.sourceURL ?? clip.sourceApp ?? clip.id
                 let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
                 insert(kind: "inbox", id: clip.id, title: title, body: body)
             }
             for clip in (try? store.listArchive(project: slug)) ?? [] {
-                let title = clip.sourceTitle ?? clip.sourceApp ?? clip.id
+                if clip.kind == .text && filedClipIDs.contains(clip.id) { continue }
+                let title = clip.sourceTitle ?? clip.sourceURL ?? clip.sourceApp ?? clip.id
                 let body = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
                 insert(kind: "archive", id: clip.id, title: title, body: body)
             }
@@ -214,7 +218,7 @@ public final class SQLiteSearchIndex: Sendable {
     // MARK: - Search
 
     /// Queries `.binder/index.sqlite` in read-only mode. Returns `nil` if the database doesn't exist or cannot be queried.
-    public func searchReadOnly(query: String, project: String? = nil, limit: Int = 20) -> [SearchHit]? {
+    public func searchReadOnly(query: String, project: String? = nil, limit: Int = 20, includeArchive: Bool = true) -> [SearchHit]? {
         guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
         let sanitized = sanitizeFTSQuery(query)
         guard !sanitized.isEmpty else { return [] }
@@ -227,24 +231,16 @@ public final class SQLiteSearchIndex: Sendable {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 500)
 
-        let sql: String
-        if project != nil {
-            sql = """
-                SELECT project, kind, doc_id, title, snippet(documents, 4, '[', ']', '…', 18)
-                FROM documents
-                WHERE documents MATCH ? AND project = ?
-                ORDER BY bm25(documents)
-                LIMIT ?;
-                """
-        } else {
-            sql = """
-                SELECT project, kind, doc_id, title, snippet(documents, 4, '[', ']', '…', 18)
-                FROM documents
-                WHERE documents MATCH ?
-                ORDER BY bm25(documents)
-                LIMIT ?;
-                """
-        }
+        var clauses = ["documents MATCH ?"]
+        if project != nil { clauses.append("project = ?") }
+        if !includeArchive { clauses.append("kind != 'archive'") }
+        let sql = """
+            SELECT project, kind, doc_id, title, snippet(documents, 4, '[', ']', '…', 18)
+            FROM documents
+            WHERE \(clauses.joined(separator: " AND "))
+            ORDER BY bm25(documents)
+            LIMIT ?;
+            """
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -252,13 +248,14 @@ public final class SQLiteSearchIndex: Sendable {
         }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_text(stmt, 1, sanitized, -1, sqliteTransient)
+        var bindIndex: Int32 = 1
+        sqlite3_bind_text(stmt, bindIndex, sanitized, -1, sqliteTransient)
+        bindIndex += 1
         if let project {
-            sqlite3_bind_text(stmt, 2, project, -1, sqliteTransient)
-            sqlite3_bind_int(stmt, 3, Int32(max(1, limit)))
-        } else {
-            sqlite3_bind_int(stmt, 2, Int32(max(1, limit)))
+            sqlite3_bind_text(stmt, bindIndex, project, -1, sqliteTransient)
+            bindIndex += 1
         }
+        sqlite3_bind_int(stmt, bindIndex, Int32(max(1, limit)))
 
         var hits: [SearchHit] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -271,6 +268,27 @@ public final class SQLiteSearchIndex: Sendable {
             ))
         }
         return hits
+    }
+
+    static func extractFiledClipIDs(from sections: [String: SectionContent]) -> Set<String> {
+        var ids = Set<String>()
+        let prefix = "<!-- clip:"
+        let suffix = " -->"
+        for section in sections.values {
+            var searchStart = section.content.startIndex
+            while let start = section.content.range(of: prefix, range: searchStart..<section.content.endIndex) {
+                let idStart = start.upperBound
+                guard let end = section.content.range(of: suffix, range: idStart..<section.content.endIndex) else {
+                    break
+                }
+                let id = String(section.content[idStart..<end.lowerBound]).trimmingCharacters(in: .whitespaces)
+                if !id.isEmpty {
+                    ids.insert(id)
+                }
+                searchStart = end.upperBound
+            }
+        }
+        return ids
     }
 
     private func exec(_ db: OpaquePointer, _ sql: String) throws {
@@ -298,7 +316,7 @@ public final class SQLiteSearchIndex: Sendable {
 extension BinderStore {
     /// Full-text search across sections and clips. Uses read-only SQLite FTS5 when `index.sqlite` exists,
     /// falling back transparently to direct file scanning when the index is absent.
-    public func search(query: String, project: String? = nil, limit: Int = 20) throws -> [SearchHit] {
+    public func search(query: String, project: String? = nil, limit: Int = 20, includeArchive: Bool = true) throws -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         if let project {
@@ -306,7 +324,7 @@ extension BinderStore {
         }
 
         let index = SQLiteSearchIndex(dbURL: indexSQLiteURL)
-        if let ftsHits = index.searchReadOnly(query: trimmed, project: project, limit: limit) {
+        if let ftsHits = index.searchReadOnly(query: trimmed, project: project, limit: limit, includeArchive: includeArchive) {
             return ftsHits
         }
 
@@ -322,6 +340,7 @@ extension BinderStore {
 
         for slug in targetSlugs {
             let sections = try readAllSections(project: slug)
+            let filedClipIDs = SQLiteSearchIndex.extractFiledClipIDs(from: sections)
             for (_, section) in sections.sorted(by: { $0.key < $1.key }) {
                 if let snippet = makeSnippet(in: section.content, needle: needle) ?? makeSnippet(in: section.title, needle: needle) {
                     hits.append(SearchHit(project: slug, kind: "section", id: section.slug, title: section.title, snippet: snippet))
@@ -330,13 +349,16 @@ extension BinderStore {
             for clip in try listInbox(project: slug) {
                 let haystack = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
                 if let snippet = makeSnippet(in: haystack, needle: needle) {
-                    hits.append(SearchHit(project: slug, kind: "inbox", id: clip.id, title: clip.sourceTitle ?? clip.id, snippet: snippet))
+                    hits.append(SearchHit(project: slug, kind: "inbox", id: clip.id, title: clip.sourceTitle ?? clip.sourceURL ?? clip.id, snippet: snippet))
                 }
             }
-            for clip in try listArchive(project: slug) {
-                let haystack = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
-                if let snippet = makeSnippet(in: haystack, needle: needle) {
-                    hits.append(SearchHit(project: slug, kind: "archive", id: clip.id, title: clip.sourceTitle ?? clip.id, snippet: snippet))
+            if includeArchive {
+                for clip in try listArchive(project: slug) {
+                    if clip.kind == .text && filedClipIDs.contains(clip.id) { continue }
+                    let haystack = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
+                    if let snippet = makeSnippet(in: haystack, needle: needle) {
+                        hits.append(SearchHit(project: slug, kind: "archive", id: clip.id, title: clip.sourceTitle ?? clip.sourceURL ?? clip.id, snippet: snippet))
+                    }
                 }
             }
         }
@@ -345,13 +367,12 @@ extension BinderStore {
     }
 
     private func makeSnippet(in text: String, needle: String) -> String? {
-        let lower = text.lowercased()
-        guard let range = lower.range(of: needle) else { return nil }
-        let start = lower.index(range.lowerBound, offsetBy: -60, limitedBy: lower.startIndex) ?? lower.startIndex
-        let end = lower.index(range.upperBound, offsetBy: 100, limitedBy: lower.endIndex) ?? lower.endIndex
+        guard let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
+        let start = text.index(range.lowerBound, offsetBy: -60, limitedBy: text.startIndex) ?? text.startIndex
+        let end = text.index(range.upperBound, offsetBy: 100, limitedBy: text.endIndex) ?? text.endIndex
         let rawSlice = String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
-        let prefix = start > lower.startIndex ? "…" : ""
-        let suffix = end < lower.endIndex ? "…" : ""
+        let prefix = start > text.startIndex ? "…" : ""
+        let suffix = end < text.endIndex ? "…" : ""
         return "\(prefix)\(rawSlice)\(suffix)"
     }
 }

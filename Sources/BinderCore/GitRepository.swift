@@ -15,6 +15,8 @@ public struct GitCommit: Sendable, Equatable {
 }
 
 public struct GitRepository: Sendable {
+    // The watcher and UI can hold distinct handles to the same local index.
+    private static let writer = NSRecursiveLock()
     public let rootURL: URL
 
     public init(rootURL: URL) {
@@ -22,6 +24,8 @@ public struct GitRepository: Sendable {
     }
 
     public func initializeIfNeeded() throws {
+        Self.writer.lock()
+        defer { Self.writer.unlock() }
         let gitDir = rootURL.appendingPathComponent(".git")
         if !FileManager.default.fileExists(atPath: gitDir.path) {
             try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -40,6 +44,8 @@ public struct GitRepository: Sendable {
     /// so filing/archiving/deleting a fresh uncommitted clip never causes a git pathspec error.
     @discardableResult
     public func commit(paths: [String], actor: String, reason: String) throws -> String {
+        Self.writer.lock()
+        defer { Self.writer.unlock() }
         let uniquePaths = Array(Set(paths)).sorted()
         guard !uniquePaths.isEmpty else {
             throw BinderError.invalidOperation("Cannot commit with no paths")
@@ -130,6 +136,8 @@ public struct GitRepository: Sendable {
     /// Reverts a single commit by creating a new inverse commit.
     @discardableResult
     public func revert(commitHash: String) throws -> String {
+        Self.writer.lock()
+        defer { Self.writer.unlock() }
         do {
             _ = try runGit(["revert", "--no-edit", commitHash])
             return try headHash()
@@ -142,6 +150,23 @@ public struct GitRepository: Sendable {
     /// Runs git while concurrently draining stdout and stderr pipes to prevent pipe-buffer deadlocks.
     @discardableResult
     private func runGit(_ arguments: [String]) throws -> String {
+        // Another process may briefly hold the index. Never remove its lock or replay a revert.
+        var delays = [0.04, 0.10, 0.20].makeIterator()
+        while true {
+            do {
+                return try runGitOnce(arguments)
+            } catch BinderError.gitFailed(let command, let status, let message) {
+                guard command == "add" || command == "commit",
+                      status == 128, message.contains("index.lock"), message.contains("File exists"),
+                      let delay = delays.next() else {
+                    throw BinderError.gitFailed(command: command, status: status, stderr: message)
+                }
+                Thread.sleep(forTimeInterval: delay)
+            }
+        }
+    }
+
+    private func runGitOnce(_ arguments: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = arguments

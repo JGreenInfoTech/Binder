@@ -1,6 +1,6 @@
 # Binder Roadmap & Session Handoff
 
-## Completed (Milestones 1–4)
+## Completed (Milestones 1–5)
 
 ### Milestone 1 — `BinderCore` Foundation
 - Plain-file store at `~/Binder/` (local, outside iCloud Drive) under one git repo.
@@ -48,13 +48,28 @@
 
 ---
 
-## Next Up: Post-v1 / Later
+## Implemented on the v2 productivity branch
+
+- Workspace navigation, Markdown split preview, focus mode, draft recovery, file gallery, bulk inbox filing and ⌘K command palette with click-away dismissal.
+- Context inspector with token budgets, priority ordering, named presets, log slicing, copy and Markdown export.
+- About and version diagnostics, local history retries and manual Sync Now, Finder folder estimates and unavailable attachment counts.
+- [Agent context guide](AGENT_CONTEXT.md), optional recipe usage descriptions, MCP discovery, local activity and project instruction generator. Keep the guide current when changing these features.
+- Native XLSX/DOCX extraction (`OfficeDocumentExtractor`), MCP validation & proposal UX hardening (readable decoding errors, required `base_version` on section deletes, created IDs/slugs on applied proposals, section listing in `list_projects`, active 1-hour approval visibility & revocation UI, log slice manifest coverage, filed-clip search deduplication, and one-click context removal across Inbox, Archived clips, and Files without ever deleting original files outside Binder).
+
+## Next verification and open work
+
+- [ ] Verify the new sheets and helper on macOS using [the smoke tests](Tests/MacSmokeTests.md). Compare automatic project selection, instruction loading and reported client names across Codex, Claude Code and Antigravity.
+- [ ] Investigate recurrent index locks on real Macs. Preserve failed history retries across restarts and surface older unrecorded saves. Evaluate optional batching for rapid edits while retaining useful revert points.
+- [x] Add native spreadsheet and document extraction for XLSX and DOCX with clear sheet coverage, size limits and token estimates. Keep unsupported formats explicit.
+- [ ] Evaluate stable signing and document how to avoid repeated Accessibility prompts after local rebuilds.
+
+## Longer-term ideas
 
 - **Secrets vault for agents**: Keychain-backed secrets never exposed in notes; agents request scoped command/HTTP execution with Touch ID approval and output redaction.
 - **Semantic search**: Local embeddings (Ollama / LM Studio) stored in `index.sqlite` alongside FTS5.
 - **Agent-run inbox sorting**: Scheduled agent run proposing inbox filing & consolidation as one reviewable proposal.
 - **Browser URL capture (v1.1)**: Automation permission per browser (Safari/Chrome) or browser extension to capture `source_url` alongside selections.
-- **Remote agents**: Authenticated HTTP MCP transport for cloud/remote agents (e.g., Windmill).
+- **Remote agents**: Optional Streamable HTTP MCP for cloud clients with authentication, project-level permissions and explicit opt-in.
 - **Backup & multi-Mac sync**: Optional private git remote push/pull for `~/Binder/`.
 - **MCP resources**: Expose sections as browseable MCP resources.
 
@@ -63,7 +78,7 @@
 ## Developer Notes for Future Sessions
 
 - **Toolchain**: Built for macOS 14+ with Swift 6+ via **Xcode Command Line Tools** (no full `Xcode.app` required). Because CLT omits `XCTest`, `Testing.framework`, and `PreviewsMacros`:
-  - `BinderCoreTests` is an executable test runner (`swift run BinderCoreTests`, currently 15/15 passing).
+  - `BinderCoreTests` is an executable test runner (`swift run BinderCoreTests`).
   - Global hotkeys use a zero-dependency Carbon `RegisterEventHotKey` wrapper (`GlobalHotKeyManager.swift`) rather than `KeyboardShortcuts`.
   - Release bundling uses `./scripts/bundle-app.sh` (builds `BinderApp` and `binder-mcp` separately—`swift build` only accepts one `--product` per call).
 - **Swift 6 Concurrency**: Any `DispatchSource` callback on a `@MainActor` class (like `ProposalWatcher`) must use `queue: DispatchQueue.main` to avoid Swift 6 executor assertion traps.
