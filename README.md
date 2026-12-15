@@ -2,7 +2,7 @@
 
 Local-first macOS app and MCP server that collects project context (text clips, images, PDFs, audio/video, and living markdown sections) and shares it safely with coding agents like Claude Code and Antigravity.
 
-[How agents get context](AGENT_CONTEXT.md) · [Roadmap](ROADMAP.md)
+**Read this:** [How agents get context](AGENT_CONTEXT.md) · [Roadmap](ROADMAP.md)
 
 ## Architecture
 
