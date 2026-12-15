@@ -2,13 +2,10 @@
 
 Local-first macOS app and MCP server that collects project context (text clips, images, PDFs, audio/video, and living markdown sections) and shares it safely with coding agents like Claude Code and Antigravity.
 
-<<<<<<< HEAD
-**Read this:** [How agents get context](AGENT_CONTEXT.md) · [Roadmap](ROADMAP.md)
-=======
-**Read this for more detailed information on [how agents get context](AGENT_CONTEXT.md) · To see where we're going take a look at the [roadmap](ROADMAP.md)
+Read this for more detailed information on [how agents get context](AGENT_CONTEXT.md) · Also take a look at the [roadmap](ROADMAP.md).
 
 ![alt text](image-1.png)
-                                                                                                         **Example** 
+   **Example** 
 
 
 Easily add files or notes to your Binder via right-click menus, keyboard shortcuts or the application itself. Control when it gets shared with any agent. Know how many tokens each file uses before adding it, set limits on context budgets, and know what context your agents rely on and what they don't. Each time an agent calls Binder for information there it is logged; change the priority of high-value items and items that are never used. Set premissions and approve or block agents from modifying context, have Binder request approval for changes or let agents manage context without approval.
