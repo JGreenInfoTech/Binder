@@ -2,6 +2,9 @@
 
 Local-first macOS app and MCP server that collects project context (text clips, images, PDFs, audio/video, and living markdown sections) and shares it safely with coding agents like Claude Code and Antigravity.
 
+<<<<<<< HEAD
+**Read this:** [How agents get context](AGENT_CONTEXT.md) · [Roadmap](ROADMAP.md)
+=======
 **Read this for more detailed information on [how agents get context](AGENT_CONTEXT.md) · To see where we're going take a look at the [roadmap](ROADMAP.md)
 
 ![alt text](image-1.png)
@@ -69,6 +72,7 @@ In Finder, select a folder and choose **Services → Add File to Binder**. The p
 - The scan excludes hidden entries and package contents. These exclusions do not appear in the skipped count. Symlinks, unreadable entries, unsupported files and excluded directories (`node_modules`, `build`, `dist`, `DerivedData`, `vendor`) count as skipped items. A skipped directory counts once.
 - Excel, Word, PowerPoint, iWork, archives, executables, audio and video have no content estimate. Export individual spreadsheet sheets to CSV or TSV to measure the text. PDF, PNG, JPEG, GIF and WebP can get a precise count after individual capture when Anthropic counting is enabled.
 - Inbox shows **Tokens unavailable** for unmeasured attachments, including older captures without a verified content count. Project estimates omit those values and MCP `list_inbox` omits the optional `tokens` field for them.
+>>>>>>> 1f1c61f (Updated README)
 
 ## Architecture
 
