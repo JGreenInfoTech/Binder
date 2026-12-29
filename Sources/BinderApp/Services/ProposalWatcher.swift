@@ -10,6 +10,23 @@ struct PendingProposalItem: Identifiable, Sendable, Equatable {
     let preview: ProposalPreview
 }
 
+/// Serializes disk/git/SQLite proposal applications off the main actor so concurrent `.autoApply` or user
+/// approval actions execute strictly one-at-a-time and preserve `base_version` optimistic concurrency.
+private actor ProposalApplyCoordinator {
+    func applyAndWrite(
+        applier: ProposalApplier,
+        queue: ProposalQueue,
+        request: ProposalRequest,
+        overrideOps: [ProposalOperation]? = nil,
+        reviewerNote: String? = nil,
+        now: Date = Date()
+    ) -> ProposalResult {
+        let result = applier.apply(request, overrideOps: overrideOps, reviewerNote: reviewerNote, now: now)
+        try? queue.writeResult(result)
+        return result
+    }
+}
+
 /// Watches `.binder/proposals/` for incoming agent proposal requests, delegates policy & trust
 /// decisions to `BinderCore.ProposalPolicyEngine`, runs proposal application off the main thread,
 /// and prunes decided proposals older than 30 days.
@@ -30,6 +47,7 @@ final class ProposalWatcher {
     var onError: ((String) -> Void)?
 
     private var policyEngine = ProposalPolicyEngine()
+    private let applyCoordinator = ProposalApplyCoordinator()
     private var isQuietMode: () -> Bool
     private var dirFD: Int32 = -1
     private var dispatchSource: DispatchSourceFileSystemObject?
@@ -160,10 +178,16 @@ final class ProposalWatcher {
         let finalNote = (cleanNote?.isEmpty ?? true) ? nil : cleanNote
         let applierRef = applier
         let queueRef = queue
+        let coordinatorRef = applyCoordinator
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            let result = applierRef.apply(item.request, overrideOps: overrideOps, reviewerNote: finalNote)
-            try? queueRef.writeResult(result)
+            let result = await coordinatorRef.applyAndWrite(
+                applier: applierRef,
+                queue: queueRef,
+                request: item.request,
+                overrideOps: overrideOps,
+                reviewerNote: finalNote
+            )
             await MainActor.run {
                 guard let self else { return }
                 self.processingIDs.remove(id)
@@ -192,13 +216,18 @@ final class ProposalWatcher {
         let finalNote = (cleanNote?.isEmpty ?? true) ? nil : cleanNote
         let applierRef = applier
         let queueRef = queue
+        let coordinatorRef = applyCoordinator
 
         Task.detached(priority: .userInitiated) { [weak self] in
             var appliedReqs: [ProposalRequest] = []
             var firstErr: String?
             for item in askItems {
-                let result = applierRef.apply(item.request, reviewerNote: finalNote)
-                try? queueRef.writeResult(result)
+                let result = await coordinatorRef.applyAndWrite(
+                    applier: applierRef,
+                    queue: queueRef,
+                    request: item.request,
+                    reviewerNote: finalNote
+                )
                 if result.status == .applied {
                     appliedReqs.append(item.request)
                 } else if firstErr == nil, let err = result.error {
@@ -349,9 +378,14 @@ final class ProposalWatcher {
             processingIDs.insert(req.id)
             let applierRef = applier
             let queueRef = queue
+            let coordinatorRef = applyCoordinator
             Task.detached(priority: .userInitiated) { [weak self] in
-                let result = applierRef.apply(req, now: now)
-                try? queueRef.writeResult(result)
+                let result = await coordinatorRef.applyAndWrite(
+                    applier: applierRef,
+                    queue: queueRef,
+                    request: req,
+                    now: now
+                )
                 await MainActor.run {
                     guard let self else { return }
                     self.processingIDs.remove(req.id)

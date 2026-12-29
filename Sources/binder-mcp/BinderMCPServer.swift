@@ -225,8 +225,12 @@ final class BinderMCPService: Sendable {
     }
 
     private static func proposeChangesOpVariants() -> [Value] {
+        func opDiscriminator(_ name: String) -> Value {
+            .object(["type": "string", "enum": .array([.string(name)])])
+        }
+
         let baseUpdateProps: [String: Value] = [
-            "op": .object(["type": "string", "const": "update_section"]),
+            "op": opDiscriminator("update_section"),
             "section": .object(["type": "string", "description": "Target section slug"]),
             "base_version": .object(["type": "string", "description": "Expected version hash from get_context_pack, list_projects, read_section, or prior propose_changes (empty string allowed only for a section created earlier in the same batch)"]),
             "allow_rebase": .object(["type": "boolean", "description": "When true, safely rebases additive ops or non-overlapping unique edits onto external concurrent edits instead of failing stale (default false)"])
@@ -248,7 +252,7 @@ final class BinderMCPService: Sendable {
                 "type": "object",
                 "additionalProperties": .bool(false),
                 "properties": .object([
-                    "op": .object(["type": "string", "const": "add_clip"]),
+                    "op": opDiscriminator("add_clip"),
                     "text": .object(["type": "string", "description": "Clip body text"]),
                     "source": .object(["type": "string", "description": "Optional source label or URL"]),
                     "note": .object(["type": "string", "description": "Optional short note"])
@@ -259,7 +263,7 @@ final class BinderMCPService: Sendable {
                 "type": "object",
                 "additionalProperties": .bool(false),
                 "properties": .object([
-                    "op": .object(["type": "string", "const": "file_clip"]),
+                    "op": opDiscriminator("file_clip"),
                     "clip_id": .object(["type": "string"]),
                     "section": .object(["type": "string"]),
                     "position": .object(["type": "string", "enum": .array([.string("bottom"), .string("top")])])
@@ -270,7 +274,7 @@ final class BinderMCPService: Sendable {
                 "type": "object",
                 "additionalProperties": .bool(false),
                 "properties": .object([
-                    "op": .object(["type": "string", "const": "archive_clips"]),
+                    "op": opDiscriminator("archive_clips"),
                     "clip_ids": .object(["type": "array", "items": .object(["type": "string"])])
                 ]),
                 "required": .array([.string("op"), .string("clip_ids")])
@@ -279,7 +283,7 @@ final class BinderMCPService: Sendable {
                 "type": "object",
                 "additionalProperties": .bool(false),
                 "properties": .object([
-                    "op": .object(["type": "string", "const": "create_section"]),
+                    "op": opDiscriminator("create_section"),
                     "title": .object(["type": "string"]),
                     "after": .object(["type": "string", "description": "Optional section slug to insert after"]),
                     "style": .object(["type": "string", "enum": .array([.string("prose"), .string("log")])]),
@@ -334,7 +338,7 @@ final class BinderMCPService: Sendable {
                 "type": "object",
                 "additionalProperties": .bool(false),
                 "properties": .object([
-                    "op": .object(["type": "string", "const": "reorder_sections"]),
+                    "op": opDiscriminator("reorder_sections"),
                     "order": .object(["type": "array", "items": .object(["type": "string"])])
                 ]),
                 "required": .array([.string("op"), .string("order")])
@@ -343,7 +347,7 @@ final class BinderMCPService: Sendable {
                 "type": "object",
                 "additionalProperties": .bool(false),
                 "properties": .object([
-                    "op": .object(["type": "string", "const": "set_preset"]),
+                    "op": opDiscriminator("set_preset"),
                     "name": .object(["type": "string", "description": "Preset name, e.g. 'triage' or 'm365-ops'"]),
                     "budget_tokens": .object(["type": "integer", "description": "Token budget for this preset (>= 100)"]),
                     "include": .object([
@@ -360,7 +364,7 @@ final class BinderMCPService: Sendable {
                 "type": "object",
                 "additionalProperties": .bool(false),
                 "properties": .object([
-                    "op": .object(["type": "string", "const": "delete"]),
+                    "op": opDiscriminator("delete"),
                     "target": .object(["type": "string", "description": "'section:<slug>', 'clip:<id>', or 'preset:<name>'"]),
                     "base_version": .object(["type": "string", "description": "Required when deleting a section"])
                 ]),
@@ -646,9 +650,25 @@ final class BinderMCPService: Sendable {
         let explicitHeading = args["heading"]?.stringValue
 
         if let rawArray = args["sections"]?.arrayValue {
-            let specs = rawArray.compactMap(\.stringValue).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            guard !specs.isEmpty else {
+            let rawSpecs = rawArray
+                .map { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+                .filter { !$0.isEmpty }
+            guard !rawSpecs.isEmpty else {
                 throw BinderError.invalidOperation("'sections' must contain at least one section slug")
+            }
+            var specs: [String] = []
+            if rawSpecs.contains("*") {
+                let config = try store.loadProjectConfig(slug: project)
+                let expanded = ContextPackBuilder.expandIncludeSpecs(
+                    rawSpecs.map(ContextPackInclude.parse),
+                    sections: config.sections
+                )
+                specs = expanded.map { spec in
+                    if let h = spec.heading { return "\(spec.slug)#\(h)" }
+                    return spec.slug
+                }
+            } else {
+                specs = rawSpecs
             }
             let items = try specs.map {
                 try resolveSingleSectionRead(
@@ -882,30 +902,29 @@ final class BinderMCPService: Sendable {
     }
 
     private func submitAndAwaitProposal(_ request: ProposalRequest, waitSeconds: Int) async throws -> CallTool.Result {
-        // Ensure target project exists before queuing.
+        // Ensure target project exists and pre-flight operations in-memory before writing to `.binder/proposals/`,
+        // so invalid targets or already-stale base_versions fail fast in 0ms without polluting proposal history.
         _ = try store.loadProjectConfig(slug: request.project)
+        let preview = try ProposalApplier(store: store).preview(request)
+        if preview.isStale {
+            let resp = ProposalResponsePayload(
+                proposal_id: request.id,
+                status: ProposalStatus.stale.rawValue,
+                note: nil,
+                error: preview.staleReason,
+                commit_hash: nil,
+                created_clips: nil,
+                created_sections: nil,
+                section_versions: nil,
+                conflict: preview.conflict,
+                hint: "Reconcile against conflict.current_base_version and conflict.current_content, then retry."
+            )
+            return .init(content: [textBlock(try encodeJSON(resp))], isError: false)
+        }
 
         // Check whether Binder.app is running and whether Quiet Mode is active.
         let lockProbe = AppLock.inspect(at: store.appLockURL)
         if !lockProbe.isRunning || lockProbe.state?.quietMode == true {
-            // Pre-flight before queuing while closed/quiet so invalid or stale proposals fail fast with conflict recovery details.
-            let preview = try ProposalApplier(store: store).preview(request)
-            if preview.isStale {
-                let resp = ProposalResponsePayload(
-                    proposal_id: request.id,
-                    status: ProposalStatus.stale.rawValue,
-                    note: nil,
-                    error: preview.staleReason,
-                    commit_hash: nil,
-                    created_clips: nil,
-                    created_sections: nil,
-                    section_versions: nil,
-                    conflict: preview.conflict,
-                    hint: "Reconcile against conflict.current_base_version and conflict.current_content, then retry."
-                )
-                return .init(content: [textBlock(try encodeJSON(resp))], isError: false)
-            }
-
             try queue.submit(request)
             let closedHint = !lockProbe.isRunning
                 ? "Binder.app is not running. Proposal is queued and will be processed when Binder.app opens; check later with get_proposal."

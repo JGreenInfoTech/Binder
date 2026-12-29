@@ -743,6 +743,12 @@ public final class BinderStore: Sendable {
             throw BinderError.staleVersion(section: sectionSlug, expected: baseVersion, actual: current.baseVersion)
         }
         config.sections.removeAll { $0.slug == sectionSlug }
+        config.contextPack.include.removeAll { ContextPackInclude.parse($0).slug == sectionSlug }
+        for presetName in Array(config.contextPresets.keys) {
+            config.contextPresets[presetName]?.include.removeAll {
+                ContextPackInclude.parse($0).slug == sectionSlug
+            }
+        }
         let configPath = try saveProjectConfig(config, slug: slug)
         let fileURL = sectionFileURL(project: slug, section: sectionSlug)
         if FileManager.default.fileExists(atPath: fileURL.path) {

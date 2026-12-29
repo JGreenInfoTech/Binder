@@ -171,10 +171,14 @@ ARCHIVED_ONLY_TOKEN
         batch_read = json.loads(send("tools/call", dict(name="read_section", arguments=dict(sections=["overview", "references#Alpha Tool"])), 16)["content"][0]["text"])
         assert len(batch_read) == 2 and batch_read[0]["section"] == "overview" and batch_read[1]["heading"] == "## Alpha Tool", batch_read
 
-        # Verify discriminated oneOf schema on propose_changes, stale conflict recovery, and pre-commit secret guard
+        wildcard_batch = json.loads(send("tools/call", dict(name="read_section", arguments=dict(sections=["*"])), 160)["content"][0]["text"])
+        assert [s["section"] for s in wildcard_batch] == ["overview", "references"], wildcard_batch
+
+        # Verify discriminated oneOf schema on propose_changes uses portable single-value enum discriminators
         tools_list = send("tools/list", {}, 17)["tools"]
         propose_tool = [t for t in tools_list if t["name"] == "propose_changes"][0]
-        assert "oneOf" in propose_tool["inputSchema"]["properties"]["ops"]["items"], propose_tool
+        variants = propose_tool["inputSchema"]["properties"]["ops"]["items"]["oneOf"]
+        assert len(variants) == 12 and all("enum" in v["properties"]["op"] and "const" not in v["properties"]["op"] for v in variants), variants
 
         stale_prop = json.loads(send("tools/call", dict(
             name="propose_changes",
@@ -189,6 +193,19 @@ ARCHIVED_ONLY_TOKEN
         ), 19)
         secret_payload = json.loads(secret_res["content"][0]["text"])
         assert secret_res["isError"] and secret_payload["status"] == "secret_detected" and fake_pat not in secret_res["content"][0]["text"], secret_res
+
+        # Verify add_clip scans `source` for embedded URL credentials while permitting clean env-var / Basic prose
+        src_secret_res = send("tools/call", dict(
+            name="add_clip",
+            arguments=dict(text="Endpoint note", source="https://admin:SuperSecretPass99!@rmm.example.com/v1")
+        ), 20)
+        assert src_secret_res["isError"] and json.loads(src_secret_res["content"][0]["text"])["status"] == "secret_detected", src_secret_res
+
+        clean_clip_res = send("tools/call", dict(
+            name="add_clip",
+            arguments=dict(text="Basic authentication/authorization uses api_key: $HATZ_API_KEY and client_secret = HATZ_CLIENT_SECRET")
+        ), 21)
+        assert not clean_clip_res.get("isError") and json.loads(clean_clip_res["content"][0]["text"])["status"] == "pending", clean_clip_res
 
         print("PASS MCP discovery, context delivery, office extraction, validation, v2.1 enhancements, client identity and activity privacy")
     finally:

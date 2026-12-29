@@ -86,6 +86,47 @@ public struct LogEntry: Sendable, Equatable {
     }
 }
 
+/// CommonMark-compliant fenced code block state machine supporting variable fence lengths (3, 4, 5+ backticks or tildes).
+/// Ensures a 4-backtick ```` ````markdown ```` fence is never prematurely closed by an inner 3-backtick ```` ``` ```` example,
+/// and single-line inline backtick spans like ```` ```code``` ```` are not mistaken for unclosed fences.
+package struct MarkdownFenceTracker: Sendable {
+    private var activeChar: Character?
+    private var activeCount: Int = 0
+
+    package init() {}
+
+    /// Advances fence state for `rawLine` and returns `true` when the line is a fence delimiter or inside an open fenced block.
+    package mutating func processLine(_ rawLine: String) -> Bool {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if let openChar = activeChar {
+            if let first = trimmed.first, first == openChar {
+                let runLen = trimmed.prefix(while: { $0 == openChar }).count
+                let rest = trimmed.dropFirst(runLen).trimmingCharacters(in: .whitespaces)
+                if runLen >= activeCount && rest.isEmpty {
+                    activeChar = nil
+                    activeCount = 0
+                }
+            }
+            return true
+        }
+
+        if let first = trimmed.first, first == "`" || first == "~" {
+            let runLen = trimmed.prefix(while: { $0 == first }).count
+            if runLen >= 3 {
+                let rest = trimmed.dropFirst(runLen)
+                // Per CommonMark §4.5, backtick fence info strings cannot contain backtick characters.
+                if first == "`" && rest.contains("`") {
+                    return false
+                }
+                activeChar = first
+                activeCount = runLen
+                return true
+            }
+        }
+        return false
+    }
+}
+
 public enum SectionOperations {
     /// Applies search-and-replace hunks sequentially to section content.
     /// Rejects targets that match zero times, or more than once unless `edit.replaceAll == true`.
@@ -154,9 +195,15 @@ public enum SectionOperations {
             if rest.isEmpty {
                 return first + "\n\n" + cleanAddition + "\n"
             }
-            return first + "\n\n" + cleanAddition + "\n\n" + rest + "\n"
+            let lastAddLine = cleanAddition.components(separatedBy: "\n").last ?? ""
+            let firstRestLine = rest.components(separatedBy: "\n").first ?? ""
+            let sep = (isListLine(lastAddLine) && isListLine(firstRestLine)) ? "\n" : "\n\n"
+            return first + "\n\n" + cleanAddition + sep + rest + "\n"
         }
-        return cleanAddition + "\n\n" + trimmedExisting + "\n"
+        let lastAddLine = cleanAddition.components(separatedBy: "\n").last ?? ""
+        let firstExistingLine = lines.first ?? ""
+        let sep = (isListLine(lastAddLine) && isListLine(firstExistingLine)) ? "\n" : "\n\n"
+        return cleanAddition + sep + trimmedExisting + "\n"
     }
 
     /// Appends `addition` cleanly to the end of a section, keeping consecutive markdown list items tight
@@ -194,6 +241,7 @@ public enum SectionOperations {
         let subtreeBodyLines = Array(lines[(target.lineIndex + 1)..<target.endLineIndex])
         let afterSubtreeLines = Array(lines[target.endLineIndex..<lines.count])
 
+        let hadLeadingBlank = subtreeBodyLines.first?.trimmingCharacters(in: .whitespaces).isEmpty == true
         let subtreeBody = trimVerticalNewlines(subtreeBodyLines.joined(separator: "\n"))
         let afterBody = trimVerticalNewlines(afterSubtreeLines.joined(separator: "\n"))
 
@@ -212,8 +260,12 @@ public enum SectionOperations {
             newSubtreeBody = subtreeBody + sep + cleanAddition
         }
 
-        let headPart = trimVerticalNewlines(beforeAndHeading.joined(separator: "\n"))
-        var assembled = headPart + "\n\n" + newSubtreeBody
+        let headingToBodySep = (subtreeBody.isEmpty || hadLeadingBlank) ? "\n\n" : "\n"
+        var headLines = beforeAndHeading
+        while headLines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            headLines.removeLast()
+        }
+        var assembled = headLines.joined(separator: "\n") + headingToBodySep + newSubtreeBody
         if !afterBody.isEmpty {
             assembled += "\n\n" + afterBody
         }
@@ -226,22 +278,11 @@ public enum SectionOperations {
     public static func parseHeadings(in markdown: String) -> [MarkdownHeading] {
         let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var rawHeadings: [(level: Int, rawLine: String, title: String, lineIndex: Int)] = []
-        var activeFence: String?
+        var fenceTracker = MarkdownFenceTracker()
 
         for (idx, line) in lines.enumerated() {
+            if fenceTracker.processLine(line) { continue }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if let fence = fenceMarker(in: trimmed) {
-                if let current = activeFence {
-                    if trimmed.hasPrefix(current) {
-                        activeFence = nil
-                    }
-                } else {
-                    activeFence = fence
-                }
-                continue
-            }
-            guard activeFence == nil else { continue }
-
             if let parsed = parseATXHeadingLine(trimmed) {
                 rawHeadings.append((parsed.level, trimmed, parsed.title, idx))
             }
@@ -320,30 +361,74 @@ public enum SectionOperations {
         let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
         let headings = parseHeadings(in: normalized).filter { $0.level >= 2 }
         guard !headings.isEmpty else { return nil }
-
-        // 1. Direct contiguous match of query
-        if let range = normalized.range(of: query, options: .caseInsensitive),
-           let exact = enclosingHeading(in: normalized, forMatchAt: range.lowerBound) {
-            return exact
-        }
-
         let lines = normalized.components(separatedBy: "\n")
 
-        // 2. Match stripped FTS5 snippet span against heading subtrees (preferring deepest heading)
+        // 1. Collect all contiguous case-insensitive occurrences of `query`. If every exact match falls
+        //    under the same deepest sub-section heading (e.g. an identifier like `HATZ_M365_READ_ONLY`
+        //    whose underscore-split tokens also appear separately elsewhere), attribute unambiguously to it.
+        var exactHeadings: [String] = []
+        var searchStart = normalized.startIndex
+        while !query.isEmpty,
+              let r = normalized.range(of: query, options: .caseInsensitive, range: searchStart..<normalized.endIndex) {
+            if let h = enclosingHeading(in: normalized, forMatchAt: r.lowerBound),
+               !exactHeadings.contains(h) {
+                exactHeadings.append(h)
+            }
+            searchStart = r.upperBound
+        }
+        if exactHeadings.count == 1 {
+            return exactHeadings[0]
+        }
+
+        // 2. When `query` appears across multiple sub-sections (or is a non-contiguous multi-term FTS5 query),
+        //    use exact line-mapped snippet attribution: removing `[` and `]` preserves every `\n` line index
+        //    identically between `snippet` and `normalized`.
         if let snippet, !snippet.isEmpty {
-            let cleanSnippet = snippet
-                .replacingOccurrences(of: "[", with: "")
-                .replacingOccurrences(of: "]", with: "")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "… \t\n"))
-            if !cleanSnippet.isEmpty {
-                for h in headings.reversed() {
-                    let subtreeFlat = lines[h.lineIndex..<h.endLineIndex]
-                        .joined(separator: " ")
-                    if subtreeFlat.range(of: cleanSnippet, options: .caseInsensitive) != nil {
-                        return h.rawLine
+            let trimmedSnippet = trimLeadingAndTrailingEllipsis(snippet)
+            let cleanExcerpt = stripHighlightBrackets(trimmedSnippet)
+            let cleanDoc = stripHighlightBrackets(normalized)
+            if !cleanExcerpt.isEmpty,
+               let excerptRange = cleanDoc.range(of: cleanExcerpt) {
+                let startLine = cleanDoc[..<excerptRange.lowerBound].reduce(into: 0) { acc, ch in
+                    if ch == "\n" { acc += 1 }
+                }
+                let snippetLines = trimmedSnippet.components(separatedBy: "\n")
+                var scoreByHeadingIdx: [Int: Int] = [:]
+                for (offset, sLine) in snippetLines.enumerated() {
+                    let docLine = startLine + offset
+                    let bracketHits = sLine.reduce(into: 0) { acc, ch in
+                        if ch == "[" { acc += 1 }
+                    }
+                    let lineWeight = bracketHits > 0
+                        ? bracketHits * 10
+                        : (sLine.range(of: query, options: .caseInsensitive) != nil ? 5 : 0)
+                    guard lineWeight > 0 else { continue }
+                    if let hIdx = headings.indices.last(where: {
+                        headings[$0].lineIndex <= docLine && docLine < headings[$0].endLineIndex
+                    }) {
+                        scoreByHeadingIdx[hIdx, default: 0] += lineWeight
                     }
                 }
+                if let bestIdx = scoreByHeadingIdx.keys.max(by: { lhs, rhs in
+                    let lScore = scoreByHeadingIdx[lhs, default: 0]
+                    let rScore = scoreByHeadingIdx[rhs, default: 0]
+                    if lScore != rScore { return lScore < rScore }
+                    if headings[lhs].level != headings[rhs].level { return headings[lhs].level < headings[rhs].level }
+                    return lhs < rhs
+                }) {
+                    return headings[bestIdx].rawLine
+                }
+                let midLine = startLine + (snippetLines.count / 2)
+                if let hIdx = headings.indices.last(where: {
+                    headings[$0].lineIndex <= midLine && docLineIsWithin(midLine, heading: headings[$0])
+                }) {
+                    return headings[hIdx].rawLine
+                }
             }
+        }
+
+        if let firstExact = exactHeadings.first {
+            return firstExact
         }
 
         // 3. Score tokenized query terms across heading subtrees (tie-breaking toward deepest heading)
@@ -386,8 +471,15 @@ public enum SectionOperations {
 
         let candidates: [MarkdownHeading]
         if let explicit {
-            candidates = headings.filter {
+            let exactLevel = headings.filter {
                 $0.level == explicit.level && normalizeHeadingComparisonKey($0.title) == targetNorm
+            }
+            if !exactLevel.isEmpty {
+                candidates = exactLevel
+            } else {
+                candidates = headings.filter {
+                    $0.level == explicit.level && normalizeHeadingComparisonKey($0.title).hasPrefix(targetNorm)
+                }
             }
         } else {
             let subHeadings = headings.filter { $0.level >= 2 && normalizeHeadingComparisonKey($0.title) == targetNorm }
@@ -451,10 +543,25 @@ public enum SectionOperations {
             .lowercased()
     }
 
-    private static func fenceMarker(in trimmedLine: String) -> String? {
-        if trimmedLine.hasPrefix("```") { return "```" }
-        if trimmedLine.hasPrefix("~~~") { return "~~~" }
-        return nil
+    private static func docLineIsWithin(_ line: Int, heading: MarkdownHeading) -> Bool {
+        heading.lineIndex <= line && line < heading.endLineIndex
+    }
+
+    private static func stripHighlightBrackets(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "[", with: "")
+            .replacingOccurrences(of: "]", with: "")
+    }
+
+    private static func trimLeadingAndTrailingEllipsis(_ text: String) -> String {
+        var result = text
+        while result.hasPrefix("…") {
+            result.removeFirst()
+        }
+        while result.hasSuffix("…") {
+            result.removeLast()
+        }
+        return result
     }
 
     private static func trimVerticalNewlines(_ text: String) -> String {
@@ -621,8 +728,10 @@ public enum SectionOperations {
             }
         }
 
+        var fenceTracker = MarkdownFenceTracker()
         for line in lines {
-            if let date = extractLogHeadingDate(from: line) {
+            let insideFence = fenceTracker.processLine(line)
+            if !insideFence, let date = extractLogHeadingDate(from: line) {
                 flushCurrent()
                 currentDate = date
                 currentHeading = line

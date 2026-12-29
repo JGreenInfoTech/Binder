@@ -300,7 +300,18 @@ public struct ProposalApplier: Sendable {
                 // or opt-in safe rebase for additive / non-overlapping surgical edits against external changes.
                 let createdInSameProposal = createdSectionSlugs.contains(sectionSlug) && sectionsToWrite[sectionSlug] != nil
                 if currentVersion != baseVersion && !(createdInSameProposal && baseVersion.isEmpty) {
-                    let isAdditive = (prependAfterTitle != nil || append != nil || insertUnderHeading != nil)
+                    let isAdditive: Bool
+                    if prependAfterTitle != nil || append != nil {
+                        isAdditive = true
+                    } else if let insertUnderHeading {
+                        isAdditive = (try? SectionOperations.insertUnderHeading(
+                            insertUnderHeading,
+                            in: currentContent,
+                            sectionSlug: sectionSlug
+                        )) != nil
+                    } else {
+                        isAdditive = false
+                    }
                     let isSafeSurgical = (edits != nil && SectionOperations.canCleanlyRebaseEdits(edits!, onto: currentContent))
                     let canRebase = (allowRebase == true)
                         && !mutatedSectionSlugs.contains(sectionSlug)
@@ -522,6 +533,12 @@ public struct ProposalApplier: Sendable {
                         )
                     }
                     workingConfig.sections.removeAll { $0.slug == sectionSlug }
+                    workingConfig.contextPack.include.removeAll { ContextPackInclude.parse($0).slug == sectionSlug }
+                    for presetName in Array(workingConfig.contextPresets.keys) {
+                        workingConfig.contextPresets[presetName]?.include.removeAll {
+                            ContextPackInclude.parse($0).slug == sectionSlug
+                        }
+                    }
                     configChanged = true
                     workingSections.removeValue(forKey: sectionSlug)
                     sectionVersions.removeValue(forKey: sectionSlug)

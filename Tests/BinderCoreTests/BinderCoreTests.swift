@@ -57,7 +57,8 @@ struct BinderCoreTestRunner {
             ("Due reminders, skip reasons, wildcards, and H1 normalization", testDueRemindersWildcardsSkipReasonsAndHeadingNormalization),
             ("Additive section edits, replace_all, and update_section exclusivity", testAdditiveEditsReplaceAllAndExclusivity),
             ("Heading subtrees, TOC, search heading attribution, and set_preset", testHeadingSubsectionsSearchAttributionAndPresets),
-            ("Pre-commit secret scanner, redaction exemption, and Always Ask escalation", testSecretScannerGuardrailAndRedactionExemption)
+            ("Pre-commit secret scanner, redaction exemption, and Always Ask escalation", testSecretScannerGuardrailAndRedactionExemption),
+            ("Nested 4-backtick fences, multi-op create+preset, rebase conflict, FTS5 multiline, and secret precision", testReviewHardeningEdgeCases)
         ]
 
         var passed = 0
@@ -1845,5 +1846,212 @@ struct BinderCoreTestRunner {
         )
         try expect(!SecretScanner.scanRequest(leakClipReq).isEmpty)
         try expect(PolicyEvaluator.effectivePolicy(for: leakClipReq, policies: ProjectPolicies()) == .alwaysAsk)
+    }
+
+    static func testReviewHardeningEdgeCases() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let git = GitRepository(rootURL: tempDir)
+        let applier = ProposalApplier(store: store, git: git)
+        let (slug, _, initPaths) = try store.createProject(name: "Hardening QA")
+        try git.commit(paths: initPaths, actor: "user", reason: "Init")
+
+        // 1. Quadruple-backtick ```` fences enclosing ``` markdown examples + inline ```code``` spans
+        let arch0 = try store.readSection(project: slug, section: "architecture")
+        let nestedFenceDoc = """
+        # Architecture
+
+        Inline triple backtick ```not a fence``` stays inline.
+
+        ## Outer Documented Tool
+        - First bullet
+        ````markdown
+        ```bash
+        # Fake H1 inside nested fence
+        echo "[due: 2020-01-01] fake reminder"
+        ```
+        ## Fake H2 inside 4-backtick fence
+        # Another Fake H1 inside 4-backtick fence
+        ````
+
+        ## Real Next Section
+        - Real bullet
+        """
+        _ = try store.updateSection(project: slug, section: "architecture", baseVersion: arch0.baseVersion, newContent: nestedFenceDoc)
+
+        let arch1 = try store.readSection(project: slug, section: "architecture")
+        let parsedHeadings = SectionOperations.parseHeadings(in: arch1.content)
+        try expect(parsedHeadings.map(\.rawLine) == ["# Architecture", "## Outer Documented Tool", "## Real Next Section"],
+                   "Nested 4-backtick fence leaked fake headings: \(parsedHeadings)")
+
+        // insert_under_heading bottom on `## Outer Documented Tool` must land AFTER the ```` block and BEFORE `## Real Next Section`,
+        // and preserve tight heading spacing without injecting an extra blank line after `## Outer Documented Tool`.
+        let insNested = try SectionOperations.insertUnderHeading(
+            HeadingInsertion(heading: "## Outer Documented", position: "bottom", text: "- Appended after 4-backtick fence"),
+            in: arch1.content,
+            sectionSlug: "architecture"
+        )
+        try expect(insNested.contains("## Outer Documented Tool\n- First bullet"), "Unexpected blank line injected after tight heading:\n\(insNested)")
+        let fenceCloseRange = insNested.range(of: "````\n\n- Appended after 4-backtick fence\n\n## Real Next Section")
+        try expect(fenceCloseRange != nil, "Inserted text placed at wrong boundary:\n\(insNested)")
+
+        // ContextPackBuilder must NOT demote `# Another Fake H1` inside ```` and must NOT surface `[due: 2020-01-01]`
+        let oq0 = try store.readSection(project: slug, section: "open-questions")
+        _ = try store.updateSection(
+            project: slug,
+            section: "open-questions",
+            baseVersion: oq0.baseVersion,
+            newContent: """
+            # Open questions
+
+            - ~~Lift temporary Datto AV exclusions~~ <!-- due: 2026-12-28 -->
+            - Resolved inline ~~[due: 2026-12-28] old cue~~ note
+            1. [x] Numbered completed item [due: 2026-12-28]
+            """
+        )
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let builtAt = BinderUtilities.parseISO8601("2026-12-29T12:00:00Z")!
+        let fencePack = try store.buildContextPack(project: slug, timeZone: utc, builtAt: builtAt)
+        try expect(fencePack.dueItems.isEmpty, "Expected 0 due items from nested fence & completed/struck lines, got \(fencePack.dueItems)")
+        try expect(fencePack.markdown.contains("\n# Another Fake H1 inside 4-backtick fence\n"),
+                   "ContextPackBuilder corrupted H1 inside 4-backtick fence:\n\(fencePack.markdown)")
+
+        // 2. Atomic multi-op: `create_section` followed immediately by `set_preset` referencing `new-section#Subheading`,
+        //    plus graceful manifest reporting if that heading is later renamed, and wildcard deduplication for `["runbooks#M365 Triage", "*"]`.
+        let atomicBatch = applier.apply(ProposalRequest(
+            id: "p_hard001",
+            project: slug,
+            agent: "agent",
+            reason: "Create runbooks section and triage preset atomically",
+            ops: [
+                .createSection(
+                    title: "Runbooks",
+                    after: "architecture",
+                    style: .prose,
+                    purpose: "Step-by-step incident playbooks",
+                    content: "# Runbooks\n\n## M365 Triage\nCheck BEC indicators.\n\n## EDR Triage\nCheck quarantine.\n"
+                ),
+                .setPreset(
+                    name: "m365-triage",
+                    budgetTokens: 3000,
+                    include: ["overview", "runbooks#M365 Triage"],
+                    whenToUse: "M365 ticket triage"
+                )
+            ]
+        ))
+        try expect(atomicBatch.status == .applied, "Atomic create_section + set_preset failed: \(String(describing: atomicBatch.error))")
+
+        let wildcardWithSlice = try store.buildContextPack(
+            project: slug,
+            includeOverride: ["runbooks#M365 Triage", "*", "overview"],
+            timeZone: utc,
+            builtAt: builtAt
+        )
+        try expect(wildcardWithSlice.markdown.contains("Check BEC indicators.") && !wildcardWithSlice.markdown.contains("Check quarantine."),
+                   "Wildcard '*' overwrote explicit heading slice on runbooks")
+        let runbooksManifest = wildcardWithSlice.manifest.first { $0.slug == "runbooks" }!
+        try expect(runbooksManifest.includedTokens <= runbooksManifest.totalTokens)
+
+        // Rename `## M365 Triage` -> `## Entra ID Triage`: preset build must NOT drop `runbooks` from manifest,
+        // AND `allow_rebase: true` on `insert_under_heading` targeting old heading must return `.stale` WITH `conflict` payload!
+        let rbBeforeRename = try store.readSection(project: slug, section: "runbooks")
+        let renameHeadingRes = applier.apply(ProposalRequest(
+            id: "p_hard002",
+            project: slug,
+            agent: "agent-a",
+            reason: "Rename M365 heading",
+            ops: [.updateSection(
+                section: "runbooks",
+                baseVersion: rbBeforeRename.baseVersion,
+                edits: [SectionEdit(find: "## M365 Triage", replace: "## Entra ID Triage")]
+            )]
+        ))
+        try expect(renameHeadingRes.status == .applied)
+
+        let stalePresetPack = try store.buildContextPack(project: slug, preset: "m365-triage", timeZone: utc, builtAt: builtAt)
+        let missingHeadingEntry = stalePresetPack.manifest.first { $0.slug == "runbooks" }
+        try expect(missingHeadingEntry != nil && missingHeadingEntry?.status == .skipped && missingHeadingEntry?.note?.contains("not found") == true,
+                   "Expected runbooks to remain in manifest with missing-heading note, got \(String(describing: missingHeadingEntry))")
+
+        let staleHeadingRebase = applier.apply(ProposalRequest(
+            id: "p_hard003",
+            project: slug,
+            agent: "agent-b",
+            reason: "Concurrent insert under renamed heading",
+            ops: [.updateSection(
+                section: "runbooks",
+                baseVersion: rbBeforeRename.baseVersion,
+                insertUnderHeading: HeadingInsertion(heading: "## M365 Triage", text: "- Audit forwarding rules"),
+                allowRebase: true
+            )]
+        ))
+        try expect(staleHeadingRebase.status == .stale && staleHeadingRebase.conflict?.currentContent.contains("## Entra ID Triage") == true,
+                   "Expected stale status with 1-turn conflict payload when rebase target heading was renamed, got \(staleHeadingRebase)")
+
+        // Deleting `runbooks` also prunes dangling `runbooks#...` from presets
+        let rbCurrent = try store.readSection(project: slug, section: "runbooks")
+        let delSecRes = applier.apply(ProposalRequest(
+            id: "p_hard004",
+            project: slug,
+            agent: "agent",
+            reason: "Delete runbooks",
+            ops: [.delete(target: .section("runbooks"), baseVersion: rbCurrent.baseVersion)]
+        ))
+        try expect(delSecRes.status == .applied)
+        try expect(try store.loadProjectConfig(slug: slug).contextPresets["m365-triage"]?.include == ["overview"])
+
+        // 3. FTS5 multi-line snippet attribution matches the snippet's actual subtree (not the first casual mention)
+        let ref0 = try store.readSection(project: slug, section: "references")
+        _ = try store.updateSection(
+            project: slug,
+            section: "references",
+            baseVersion: ref0.baseVersion,
+            newContent: """
+            # References
+
+            ## General Notes
+            Casual single mention of ZETA_SIGNAL in overview notes.
+
+            ## Detailed ZETA Cluster
+            Primary ZETA_SIGNAL line one
+            with ZETA_SIGNAL line two
+            and ZETA_SIGNAL line three across newlines.
+            """
+        )
+        try SQLiteSearchIndex(dbURL: store.indexSQLiteURL).rebuild(from: store)
+        let zetaHits = try store.search(query: "ZETA_SIGNAL", project: slug)
+        try expect(zetaHits.count == 1 && zetaHits[0].heading == "## Detailed ZETA Cluster",
+                   "Expected FTS5 multiline snippet to attribute to '## Detailed ZETA Cluster', got \(zetaHits)")
+
+        // 4. SecretScanner precision: zero false positives on English `Basic word/word`, `$ENV_VAR`, `SCREAMING_SNAKE_CASE`, `process.env`, file paths, and UUIDs;
+        //    true detections on real RFC 7617 Base64 `Basic`, Stripe `sk_live_`, PGP blocks, and `add_clip.source` URL credentials!
+        let cleanDevAndMSPProse = """
+        - Auth flow: Basic authentication/authorization and Basic troubleshooting/diagnostics
+        - api_key: $ANTHROPIC_API_KEY_PROD
+        - client_secret = HATZ_M365_CLIENT_SECRET
+        - access_token = process.env.HATZ_ACCESS_TOKEN
+        - private_key: ~/.ssh/id_ed25519_production
+        - secret_key: 9e5f790c-09f0-4453-8e0d-ec92ef5d806c
+        """
+        let fp = SecretScanner.scanText(cleanDevAndMSPProse)
+        try expect(fp.isEmpty, "Unexpected SecretScanner false positive: \(fp)")
+
+        let basicRaw = Data("admin:SuperSecretPass99!".utf8).base64EncodedString()
+        let fakeStripe = "sk_live_" + "9Km2Pq7Rs1Tv5Wx0Yz4Ab8Cd"
+        let pgpHeader = "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"
+        try expect(SecretScanner.scanText("Authorization: Basic \(basicRaw)").first?.kind == "HTTP Basic credentials")
+        try expect(SecretScanner.scanText("Key: \(fakeStripe)").first?.kind == "API secret key")
+        try expect(SecretScanner.scanText(pgpHeader).first?.kind == "Private key block")
+
+        let sourceLeakReq = ProposalRequest(
+            id: "p_sec_src",
+            project: "demo",
+            agent: "agent",
+            reason: "Clip with URL credentials in source",
+            ops: [.addClip(text: "Clean body", source: "https://admin:SuperSecretPass99!@rmm.acme.local/api", note: nil)]
+        )
+        let srcFindings = SecretScanner.scanRequest(sourceLeakReq)
+        try expect(srcFindings.count == 1 && srcFindings[0].location == "ops[0].source",
+                   "Expected secret in add_clip.source to be caught, got \(srcFindings)")
     }
 }

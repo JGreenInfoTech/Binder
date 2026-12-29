@@ -26,6 +26,23 @@ public enum SecretScanner {
         let valueGroup: Int
         let checkPlaceholder: Bool
         let minimumEntropy: Double?
+        let customValidator: (@Sendable (String) -> Bool)?
+
+        init(
+            kind: String,
+            pattern: String,
+            valueGroup: Int,
+            checkPlaceholder: Bool,
+            minimumEntropy: Double?,
+            customValidator: (@Sendable (String) -> Bool)? = nil
+        ) {
+            self.kind = kind
+            self.pattern = pattern
+            self.valueGroup = valueGroup
+            self.checkPlaceholder = checkPlaceholder
+            self.minimumEntropy = minimumEntropy
+            self.customValidator = customValidator
+        }
     }
 
     private static let rules: [Rule] = [
@@ -38,7 +55,7 @@ public enum SecretScanner {
         ),
         Rule(
             kind: "API secret key",
-            pattern: #"\bsk-(?!ant-)(?:proj-|live-|test-|svcacct-)?[A-Za-z0-9\-_]{20,}\b"#,
+            pattern: #"\b(?:sk-(?!ant-)(?:proj-|live-|test-|svcacct-)?|sk_(?:live|test)_|rk_(?:live|test)_)[A-Za-z0-9\-_]{20,}\b"#,
             valueGroup: 0,
             checkPlaceholder: true,
             minimumEntropy: 3.0
@@ -80,7 +97,7 @@ public enum SecretScanner {
         ),
         Rule(
             kind: "Private key block",
-            pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"#,
+            pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"#,
             valueGroup: 0,
             checkPlaceholder: false,
             minimumEntropy: nil
@@ -94,10 +111,11 @@ public enum SecretScanner {
         ),
         Rule(
             kind: "HTTP Basic credentials",
-            pattern: #"\bBasic\s+([A-Za-z0-9+/]{20,}={0,2})\b"#,
+            pattern: #"\bBasic\s+([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=])"#,
             valueGroup: 1,
             checkPlaceholder: true,
-            minimumEntropy: 3.0
+            minimumEntropy: nil,
+            customValidator: { isValidHTTPBasicToken($0) }
         ),
         Rule(
             kind: "JSON Web Token",
@@ -115,7 +133,7 @@ public enum SecretScanner {
         ),
         Rule(
             kind: "Connection string password",
-            pattern: #"\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql)://[^:\s/@]+:([^@\s"'`]{8,})@"#,
+            pattern: #"\b(?:https?|postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql)://[^:\s/@]+:([^@\s"'`]{8,})@"#,
             valueGroup: 1,
             checkPlaceholder: true,
             minimumEntropy: nil
@@ -163,6 +181,9 @@ public enum SecretScanner {
                 if rule.checkPlaceholder && isLikelyPlaceholder(candidate) {
                     continue
                 }
+                if let validator = rule.customValidator, !validator(candidate) {
+                    continue
+                }
                 if let minEntropy = rule.minimumEntropy {
                     // Pure lowercase/uppercase hex digests (e.g. SHA-256 / commit hashes) are not passwords unless prefixed by a token format.
                     if isPureHexDigest(candidate) {
@@ -189,8 +210,11 @@ public enum SecretScanner {
         let prefix = "ops[\(index)]"
         var findings: [SecretFinding] = []
         switch op {
-        case .addClip(let text, _, let note):
+        case .addClip(let text, let source, let note):
             findings.append(contentsOf: scanText(text, location: "\(prefix).text"))
+            if let source {
+                findings.append(contentsOf: scanText(source, location: "\(prefix).source"))
+            }
             if let note {
                 findings.append(contentsOf: scanText(note, location: "\(prefix).note"))
             }
@@ -245,16 +269,85 @@ public enum SecretScanner {
     }
 
     private static func isLikelyPlaceholder(_ value: String) -> Bool {
-        let lower = value.lowercased()
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        // Shell variable interpolation ($API_KEY / ${API_KEY}) or filesystem paths (~/.ssh/id_ed25519)
+        if trimmed.hasPrefix("$")
+            || trimmed.hasPrefix("~/")
+            || trimmed.hasPrefix("/")
+            || trimmed.hasPrefix("./")
+            || trimmed.hasPrefix("../") {
+            return true
+        }
+
+        let lower = trimmed.lowercased()
         if placeholderMarkers.contains(where: { lower.contains($0) }) {
             return true
         }
+
+        // Common code/vault lookup expressions (e.g. process.env.API_KEY, os.environ[...], op://vault/item)
+        let referencePrefixes = [
+            "process.env.", "os.environ", "os.getenv", "env[",
+            "system.getenv", "keychain:", "op://", "vault:"
+        ]
+        if referencePrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return true
+        }
+
+        if isUUID(trimmed) || isEnvVarIdentifier(trimmed) {
+            return true
+        }
+
         // Reject trivial all-identical digit/character strings like 000000-000000-...
         let alnum = lower.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
         if Set(alnum).count <= 2 {
             return true
         }
         return false
+    }
+
+    /// Validates RFC 7617 Base64 `username:password` tokens so English phrases like `Basic authentication/authorization` never false-positive.
+    private static func isValidHTTPBasicToken(_ candidate: String) -> Bool {
+        guard candidate.count >= 16,
+              candidate.count % 4 == 0,
+              let decoded = Data(base64Encoded: candidate),
+              let credentials = String(data: decoded, encoding: .utf8),
+              let colon = credentials.firstIndex(of: ":") else {
+            return false
+        }
+        let username = String(credentials[..<colon])
+        let password = String(credentials[credentials.index(after: colon)...])
+        guard !username.isEmpty, password.count >= 4 else { return false }
+        guard credentials.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else {
+            return false
+        }
+        return !isLikelyPlaceholder(credentials) && !isLikelyPlaceholder(password)
+    }
+
+    private static func isUUID(_ value: String) -> Bool {
+        guard value.count == 36 else { return false }
+        let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+        let expected = [8, 4, 4, 4, 12]
+        guard parts.count == 5, zip(parts, expected).allSatisfy({ $0.0.count == $0.1 }) else {
+            return false
+        }
+        return parts.joined().unicodeScalars.allSatisfy {
+            ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") || ($0 >= "A" && $0 <= "F")
+        }
+    }
+
+    /// Recognizes `SCREAMING_SNAKE_CASE` environment variable names (must start with A-Z, contain `_`, and have no lowercase letters).
+    private static func isEnvVarIdentifier(_ value: String) -> Bool {
+        guard value.count >= 6,
+              let first = value.unicodeScalars.first,
+              first >= "A" && first <= "Z",
+              value.contains("_") else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy {
+            ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") || $0 == "_"
+        }
     }
 
     private static func isPureHexDigest(_ value: String) -> Bool {

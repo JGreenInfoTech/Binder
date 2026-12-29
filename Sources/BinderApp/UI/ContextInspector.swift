@@ -16,13 +16,20 @@ struct ContextInspector: View {
     @Environment(\.dismiss) private var dismiss
 
     private struct Row: Identifiable {
+        let id = UUID()
         var definition: SectionDefinition
         var enabled: Bool
         var recent: Int
         var heading: String?
-        var id: String { definition.slug }
+        var slug: String { definition.slug }
         var spec: String {
-            ContextPackInclude(slug: id, lastCount: recent > 0 ? recent : nil, heading: heading).rawSpec
+            let cleanHeading = heading?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let activeHeading = (cleanHeading?.isEmpty ?? true) ? nil : cleanHeading
+            return ContextPackInclude(
+                slug: slug,
+                lastCount: (activeHeading == nil && recent > 0) ? recent : nil,
+                heading: activeHeading
+            ).rawSpec
         }
     }
 
@@ -132,7 +139,7 @@ struct ContextInspector: View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             List {
                 ForEach($rows) { $row in
-                    ContextRow(row: $row, entry: pack?.manifest.first { $0.slug == row.id })
+                    ContextRow(row: $row, entry: pack?.manifest.first { $0.slug == row.slug })
                 }
                 .onMove { source, destination in rows.move(fromOffsets: source, toOffset: destination) }
             }
@@ -157,15 +164,47 @@ struct ContextInspector: View {
                         Text("~\(entry.includedTokens)/\(entry.totalTokens)").font(.caption.monospacedDigit())
                     }
                 }
+                if let currentHeading = row.heading {
+                    HStack(spacing: 4) {
+                        Text("#")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "Subheading filter",
+                            text: Binding(
+                                get: { row.heading ?? currentHeading },
+                                set: { row.heading = $0 }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .font(.caption)
+                        Button {
+                            row.heading = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Include full section instead of a single #heading")
+                    }
+                    .padding(.leading, 22)
+                }
                 HStack {
                     if let entry {
                         Text(row.enabled ? entry.status.rawValue.capitalized : "Excluded")
                             .foregroundStyle(row.enabled && entry.status != .included ? Color.orange : Color.secondary)
                     }
-                    if row.enabled && row.definition.effectiveStyle == .log {
+                    if row.enabled && row.definition.effectiveStyle == .log && row.heading == nil {
                         Spacer()
                         Stepper(row.recent == 0 ? "All entries" : "Last \(row.recent)", value: $row.recent, in: 0...max(1000, row.recent))
                             .fixedSize()
+                    } else if row.enabled && row.definition.effectiveStyle == .prose && row.heading == nil {
+                        Spacer()
+                        Button("# Heading…") {
+                            row.heading = ""
+                        }
+                        .buttonStyle(.link)
                     }
                 }.font(.caption).padding(.leading, 22)
             }.padding(.vertical, 4)
@@ -207,14 +246,14 @@ struct ContextInspector: View {
         name = preset
         budget = String(value.budget)
         var ordered: [Row] = []
-        var seen = Set<String>()
+        var includedSlugs = Set<String>()
         let expandedIncludes = ContextPackBuilder.expandIncludeSpecs(value.parsedIncludes, sections: config.sections)
         for item in expandedIncludes {
-            guard let def = config.sections.first(where: { $0.slug == item.slug }),
-                  seen.insert(item.slug).inserted else { continue }
+            guard let def = config.sections.first(where: { $0.slug == item.slug }) else { continue }
+            includedSlugs.insert(item.slug)
             ordered.append(Row(definition: def, enabled: true, recent: item.lastCount ?? 0, heading: item.heading))
         }
-        for def in config.sections where seen.insert(def.slug).inserted {
+        for def in config.sections where includedSlugs.insert(def.slug).inserted {
             ordered.append(Row(definition: def, enabled: false, recent: 0, heading: nil))
         }
         rows = ordered

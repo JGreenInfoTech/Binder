@@ -182,6 +182,51 @@ public struct ContextPackBuilder: Sendable {
             )
             let totalSectionTokens = estimator.estimate("\n" + fullSectionBlock)
 
+            func recordManifest(
+                includedTokens: Int,
+                status: ContextPackSectionStatus,
+                skipReason: ContextPackSkipReason?,
+                note: String?,
+                sectionTotalTokens: Int = totalSectionTokens
+            ) {
+                if let existingIdx = manifestIndexBySlug[section.slug] {
+                    // Coalesce multiple `section#Heading` slices for the same section into one manifest entry.
+                    manifest[existingIdx].includedTokens += includedTokens
+                    manifest[existingIdx].totalTokens = max(
+                        manifest[existingIdx].totalTokens,
+                        sectionTotalTokens,
+                        manifest[existingIdx].includedTokens
+                    )
+                    if status == .included && manifest[existingIdx].status == .skipped {
+                        manifest[existingIdx].status = .cut
+                        manifest[existingIdx].skipReason = nil
+                    } else if status == .cut {
+                        manifest[existingIdx].status = .cut
+                        manifest[existingIdx].skipReason = nil
+                    }
+                    if let note {
+                        if let prev = manifest[existingIdx].note {
+                            manifest[existingIdx].note = "\(prev); \(note)"
+                        } else {
+                            manifest[existingIdx].note = note
+                        }
+                    }
+                } else {
+                    manifestIndexBySlug[section.slug] = manifest.count
+                    manifest.append(ContextPackManifestEntry(
+                        slug: section.slug,
+                        title: section.title,
+                        totalTokens: max(sectionTotalTokens, includedTokens),
+                        includedTokens: includedTokens,
+                        status: status,
+                        note: note,
+                        baseVersion: section.baseVersion,
+                        purpose: purpose,
+                        skipReason: skipReason
+                    ))
+                }
+            }
+
             let preparedContent: String
             var sliceNote: String?
             var headingLabel: String?
@@ -196,6 +241,12 @@ public struct ContextPackBuilder: Sendable {
                     headingLabel = extracted.heading.title
                     sliceNote = "heading: \(extracted.heading.rawLine)"
                 } else {
+                    recordManifest(
+                        includedTokens: 0,
+                        status: .skipped,
+                        skipReason: nil,
+                        note: "heading '\(headingQuery)' not found"
+                    )
                     continue
                 }
             } else if section.style == .log {
@@ -232,50 +283,15 @@ public struct ContextPackBuilder: Sendable {
             let preparedTokens = estimator.estimate("\n" + preparedBlock)
             let manifestTotalTokens = max(totalSectionTokens, preparedTokens)
 
-            func recordManifest(includedTokens: Int, status: ContextPackSectionStatus, skipReason: ContextPackSkipReason?, note: String?) {
-                if let existingIdx = manifestIndexBySlug[section.slug] {
-                    // Coalesce multiple `section#Heading` slices for the same section into one manifest entry.
-                    manifest[existingIdx].includedTokens += includedTokens
-                    manifest[existingIdx].totalTokens = max(manifest[existingIdx].totalTokens, manifestTotalTokens)
-                    if status == .included && manifest[existingIdx].status == .skipped {
-                        manifest[existingIdx].status = .cut
-                        manifest[existingIdx].skipReason = nil
-                    } else if status == .cut {
-                        manifest[existingIdx].status = .cut
-                        manifest[existingIdx].skipReason = nil
-                    }
-                    if let note {
-                        if let prev = manifest[existingIdx].note {
-                            manifest[existingIdx].note = "\(prev); \(note)"
-                        } else {
-                            manifest[existingIdx].note = note
-                        }
-                    }
-                } else {
-                    manifestIndexBySlug[section.slug] = manifest.count
-                    manifest.append(ContextPackManifestEntry(
-                        slug: section.slug,
-                        title: section.title,
-                        totalTokens: manifestTotalTokens,
-                        includedTokens: includedTokens,
-                        status: status,
-                        note: note,
-                        baseVersion: section.baseVersion,
-                        purpose: purpose,
-                        skipReason: skipReason
-                    ))
-                }
-            }
-
             if budgetExhausted || remaining <= 0 {
-                recordManifest(includedTokens: 0, status: .skipped, skipReason: .overBudget, note: sliceNote)
+                recordManifest(includedTokens: 0, status: .skipped, skipReason: .overBudget, note: sliceNote, sectionTotalTokens: manifestTotalTokens)
                 continue
             }
 
             if preparedTokens <= remaining {
                 bodyBlocks.append(preparedBlock)
                 remaining -= preparedTokens
-                recordManifest(includedTokens: preparedTokens, status: .included, skipReason: nil, note: sliceNote)
+                recordManifest(includedTokens: preparedTokens, status: .included, skipReason: nil, note: sliceNote, sectionTotalTokens: manifestTotalTokens)
             } else {
                 // Cut at a paragraph (or line) boundary for the first section that exceeds remaining budget.
                 let truncated = truncateAtParagraphBoundary(
@@ -289,9 +305,9 @@ public struct ContextPackBuilder: Sendable {
                     let used = estimator.estimate(truncated)
                     bodyBlocks.append(truncated)
                     remaining = max(0, remaining - used)
-                    recordManifest(includedTokens: used, status: .cut, skipReason: nil, note: sliceNote)
+                    recordManifest(includedTokens: used, status: .cut, skipReason: nil, note: sliceNote, sectionTotalTokens: manifestTotalTokens)
                 } else {
-                    recordManifest(includedTokens: 0, status: .skipped, skipReason: .overBudget, note: sliceNote)
+                    recordManifest(includedTokens: 0, status: .skipped, skipReason: .overBudget, note: sliceNote, sectionTotalTokens: manifestTotalTokens)
                 }
             }
         }
@@ -370,20 +386,33 @@ public struct ContextPackBuilder: Sendable {
         )
     }
 
-    /// Expands `"*"` wildcards into all remaining project sections in configured order without duplicating whole-section entries.
+    /// Expands `"*"` wildcards into all unmentioned project sections in configured order and deduplicates repeated entries.
     public static func expandIncludeSpecs(_ specs: [ContextPackInclude], sections: [SectionDefinition]) -> [ContextPackInclude] {
-        let explicitWholeSlugs = Set(specs.filter { !$0.isWildcard && $0.heading == nil }.map(\.slug))
+        let explicitSlugs = Set(specs.filter { !$0.isWildcard }.map(\.slug))
         var expanded: [ContextPackInclude] = []
         var emittedWildcard = false
+        var seenWholeSlugs = Set<String>()
+        var seenExactSpecs = Set<String>()
+
         for spec in specs {
             if spec.isWildcard {
                 guard !emittedWildcard else { continue }
                 emittedWildcard = true
-                for def in sections where !explicitWholeSlugs.contains(def.slug) {
+                for def in sections where !explicitSlugs.contains(def.slug) && seenWholeSlugs.insert(def.slug).inserted {
+                    seenExactSpecs.insert(def.slug)
                     expanded.append(ContextPackInclude(slug: def.slug))
                 }
+            } else if let heading = spec.heading {
+                guard !seenWholeSlugs.contains(spec.slug) else { continue }
+                let key = "\(spec.slug)#\(heading.lowercased())"
+                if seenExactSpecs.insert(key).inserted {
+                    expanded.append(spec)
+                }
             } else {
-                expanded.append(spec)
+                if seenWholeSlugs.insert(spec.slug).inserted {
+                    seenExactSpecs.insert(spec.slug)
+                    expanded.append(spec)
+                }
             }
         }
         return expanded
@@ -431,49 +460,46 @@ public struct ContextPackBuilder: Sendable {
         for def in config.sections {
             guard let section = sections[def.slug] else { continue }
             let lines = section.content.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            var activeFence: String?
+            var fenceTracker = MarkdownFenceTracker()
 
             for (lineIdx, rawLine) in lines.enumerated() {
+                if fenceTracker.processLine(rawLine) { continue }
                 let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                    let marker = trimmed.hasPrefix("```") ? "```" : "~~~"
-                    if let current = activeFence {
-                        if trimmed.hasPrefix(current) { activeFence = nil }
-                    } else {
-                        activeFence = marker
-                    }
-                    continue
-                }
-                guard activeFence == nil, !trimmed.isEmpty else { continue }
-                if isCompletedOrStruckLine(trimmed) { continue }
+                guard !trimmed.isEmpty else { continue }
+                if isCompletedOrStruckLine(trimmed, cueRegexes: regexes) { continue }
 
-                // Blank out inline `...` code spans so documentation examples never trigger live reminders.
-                let scannable = blankOutInlineCodeSpans(in: rawLine)
+                // Blank out inline `...` code spans and `~~...~~` struck spans so docs/resolved tags never trigger live reminders.
+                let scannable = blankOutStrikethroughSpans(in: blankOutInlineCodeSpans(in: rawLine))
                 let nsScan = scannable as NSString
                 let fullRange = NSRange(location: 0, length: nsScan.length)
 
-                var matchedDate: String?
+                var validDates: [String] = []
                 for rx in regexes {
-                    if let m = rx.firstMatch(in: scannable, options: [], range: fullRange),
-                       m.numberOfRanges > 1 {
+                    for m in rx.matches(in: scannable, options: [], range: fullRange) where m.numberOfRanges > 1 {
                         let dateCandidate = nsScan.substring(with: m.range(at: 1))
                         if formatter.date(from: dateCandidate) != nil {
-                            matchedDate = dateCandidate
-                            break
+                            validDates.append(dateCandidate)
                         }
                     }
                 }
 
-                guard let dueDate = matchedDate, dueDate <= cutoffStr else { continue }
+                guard let dueDate = validDates.min(), dueDate <= cutoffStr else { continue }
 
                 var summary = cleanDueLineSummary(rawLine, regexes: regexes)
                 if summary.isEmpty {
-                    // Fall back to adjacent non-empty prose/heading line if the comment stood on its own line.
+                    // Fall back to adjacent non-empty, uncompleted prose/heading line if the comment stood on its own line.
                     if lineIdx + 1 < lines.count {
+                        let nextTrimmed = lines[lineIdx + 1].trimmingCharacters(in: .whitespaces)
+                        if isCompletedOrStruckLine(nextTrimmed, cueRegexes: regexes) {
+                            continue
+                        }
                         summary = cleanDueLineSummary(lines[lineIdx + 1], regexes: regexes)
                     }
                     if summary.isEmpty, lineIdx > 0 {
-                        summary = cleanDueLineSummary(lines[lineIdx - 1], regexes: regexes)
+                        let prevTrimmed = lines[lineIdx - 1].trimmingCharacters(in: .whitespaces)
+                        if !isCompletedOrStruckLine(prevTrimmed, cueRegexes: regexes) {
+                            summary = cleanDueLineSummary(lines[lineIdx - 1], regexes: regexes)
+                        }
                     }
                     if summary.isEmpty {
                         summary = def.title
@@ -521,21 +547,74 @@ public struct ContextPackBuilder: Sendable {
         return out
     }
 
-    private static func isCompletedOrStruckLine(_ trimmed: String) -> Bool {
-        var body = trimmed
-        for prefix in ["> ", "- ", "* ", "+ "] {
-            while body.hasPrefix(prefix) {
+    private static func stripLeadingListAndQuotePrefixes(_ input: String) -> String {
+        var body = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in ["> ", "- ", "* ", "+ "] where body.hasPrefix(prefix) {
                 body = String(body.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                changed = true
+            }
+            // Strip numbered list marker like `1. ` or `1) `
+            if let sepIdx = body.firstIndex(where: { $0 == "." || $0 == ")" }), sepIdx > body.startIndex {
+                let digits = body[..<sepIdx]
+                let rest = body[body.index(after: sepIdx)...]
+                if digits.allSatisfy({ $0.isASCII && $0.isNumber }) && rest.hasPrefix(" ") {
+                    body = rest.trimmingCharacters(in: .whitespaces)
+                    changed = true
+                }
             }
         }
-        let lower = body.lowercased()
-        if lower.hasPrefix("[x]") {
+        return body
+    }
+
+    private static func isCompletedOrStruckLine(_ trimmed: String, cueRegexes: [NSRegularExpression]) -> Bool {
+        let body = stripLeadingListAndQuotePrefixes(trimmed)
+        if body.lowercased().hasPrefix("[x]") {
             return true
         }
         if body.hasPrefix("~~") && body.hasSuffix("~~") && body.count > 4 {
             return true
         }
+        // Also recognize lines whose prose is struck out before a trailing `<!-- due: ... -->` comment or tag.
+        var withoutCues = body
+        for rx in cueRegexes {
+            let range = NSRange(location: 0, length: (withoutCues as NSString).length)
+            withoutCues = rx.stringByReplacingMatches(in: withoutCues, options: [], range: range, withTemplate: "")
+        }
+        let cleanWithoutCues = stripLeadingListAndQuotePrefixes(withoutCues)
+        if cleanWithoutCues.hasPrefix("~~") && cleanWithoutCues.hasSuffix("~~") && cleanWithoutCues.count > 4 {
+            return true
+        }
         return false
+    }
+
+    private static func blankOutStrikethroughSpans(in line: String) -> String {
+        var chars = Array(line)
+        var i = 0
+        while i + 1 < chars.count {
+            if chars[i] == "~" && chars[i + 1] == "~" {
+                var j = i + 2
+                var closeIdx: Int?
+                while j + 1 < chars.count {
+                    if chars[j] == "~" && chars[j + 1] == "~" {
+                        closeIdx = j
+                        break
+                    }
+                    j += 1
+                }
+                if let closeIdx {
+                    for k in i..<(closeIdx + 2) {
+                        chars[k] = " "
+                    }
+                    i = closeIdx + 2
+                    continue
+                }
+            }
+            i += 1
+        }
+        return String(chars)
     }
 
     private static func blankOutInlineCodeSpans(in line: String) -> String {
@@ -582,8 +661,8 @@ public struct ContextPackBuilder: Sendable {
             let range = NSRange(location: 0, length: (text as NSString).length)
             text = rx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
         }
-        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefixes = ["> ", "- [ ] ", "* [ ] ", "+ [ ] ", "- ", "* ", "+ ", "### ", "## ", "# "]
+        var trimmed = stripLeadingListAndQuotePrefixes(text)
+        let prefixes = ["[ ] ", "### ", "## ", "# "]
         var stripped = true
         while stripped {
             stripped = false
@@ -636,19 +715,10 @@ public struct ContextPackBuilder: Sendable {
     private func demoteEmbeddedH1s(in text: String) -> String {
         guard !text.isEmpty else { return "" }
         var lines = text.components(separatedBy: "\n")
-        var activeFence: String?
+        var fenceTracker = MarkdownFenceTracker()
         for idx in lines.indices {
+            if fenceTracker.processLine(lines[idx]) { continue }
             let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                let marker = trimmed.hasPrefix("```") ? "```" : "~~~"
-                if let current = activeFence {
-                    if trimmed.hasPrefix(current) { activeFence = nil }
-                } else {
-                    activeFence = marker
-                }
-                continue
-            }
-            guard activeFence == nil else { continue }
             if trimmed.hasPrefix("# ") {
                 let rest = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
                 if !rest.isEmpty {
