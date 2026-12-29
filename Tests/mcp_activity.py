@@ -14,11 +14,16 @@ with tempfile.TemporaryDirectory() as folder:
     (project / "inbox").mkdir(parents=True)
     (project / "archive").mkdir(parents=True)
     (project / "files").mkdir(parents=True)
-    (project / "sections/overview.md").write_text("PRIVATE SECTION BODY")
+    (project / "sections/overview.md").write_text("# Overview\n\nPRIVATE SECTION BODY\n\n- [due: 2000-01-02] Overdue test reminder\n")
+    (project / "sections/references.md").write_text("# References\n\n## Alpha Tool\nAlpha details.\n\n## Beta Tool\nBeta details with UNIQUE_BETA_TERM.\n")
     (project / "project.yaml").write_text("""name: Example
 sections:
   - slug: overview
     title: Overview
+    purpose: High-level orientation
+  - slug: references
+    title: References
+    purpose: Per-tool operational notes
 context_pack:
   budget: 800
   include: [overview]
@@ -134,12 +139,58 @@ ARCHIVED_ONLY_TOKEN
         bad_inc = send("tools/call", dict(name="get_context_pack", arguments=dict(include=["nope"])), 9)
         assert bad_inc["isError"] and "nope" in bad_inc["content"][0]["text"], bad_inc
 
-        # Verify search include_archive parameter
+        # Verify search include_archive parameter + heading attribution
         with_arch = json.loads(send("tools/call", dict(name="search", arguments=dict(query="ARCHIVED_ONLY_TOKEN", include_archive=True)), 10)["content"][0]["text"])
         without_arch = json.loads(send("tools/call", dict(name="search", arguments=dict(query="ARCHIVED_ONLY_TOKEN", include_archive=False)), 11)["content"][0]["text"])
         assert len(with_arch) == 1 and len(without_arch) == 0, (with_arch, without_arch)
 
-        print("PASS MCP discovery, context delivery, office extraction, validation, client identity and activity privacy")
+        heading_hits = json.loads(send("tools/call", dict(name="search", arguments=dict(query="UNIQUE_BETA_TERM")), 12)["content"][0]["text"])
+        assert len(heading_hits) == 1 and heading_hits[0]["heading"] == "## Beta Tool", heading_hits
+
+        # Verify list_projects linked_to_cwd + section catalog (purpose, estimated_tokens, base_version)
+        assert item["linked_to_cwd"] is True, item
+        ov_sec = item["sections"][0]
+        assert ov_sec["purpose"] == "High-level orientation" and ov_sec["estimated_tokens"] > 0 and len(ov_sec["base_version"]) == 8, ov_sec
+
+        # Verify get_context_pack due banner, base_version, skip reason, H1 dedup, and include_all
+        pack_text = pack["content"][0]["text"]
+        assert "Due / Review Items (1):" in pack_text and "Overdue test reminder" in pack_text, pack_text
+        assert f"v: `{ov_sec['base_version']}`" in pack_text and "not in recipe" in pack_text, pack_text
+        assert "\n# Overview\n" not in pack_text, pack_text
+
+        all_pack = send("tools/call", dict(name="get_context_pack", arguments=dict(include_all=True)), 13)["content"][0]["text"]
+        assert "UNIQUE_BETA_TERM" in all_pack, all_pack
+
+        # Verify read_section heading subtree, toc_only, and batched sections
+        sub_read = send("tools/call", dict(name="read_section", arguments=dict(section="references", heading="Beta Tool")), 14)["content"][0]["text"]
+        assert "heading: ## Beta Tool" in sub_read and "UNIQUE_BETA_TERM" in sub_read and "Alpha details" not in sub_read, sub_read
+
+        toc_read = send("tools/call", dict(name="read_section", arguments=dict(section="references", toc_only=True)), 15)["content"][0]["text"]
+        assert "toc_only: true" in toc_read and "## Alpha Tool" in toc_read and "## Beta Tool" in toc_read, toc_read
+
+        batch_read = json.loads(send("tools/call", dict(name="read_section", arguments=dict(sections=["overview", "references#Alpha Tool"])), 16)["content"][0]["text"])
+        assert len(batch_read) == 2 and batch_read[0]["section"] == "overview" and batch_read[1]["heading"] == "## Alpha Tool", batch_read
+
+        # Verify discriminated oneOf schema on propose_changes, stale conflict recovery, and pre-commit secret guard
+        tools_list = send("tools/list", {}, 17)["tools"]
+        propose_tool = [t for t in tools_list if t["name"] == "propose_changes"][0]
+        assert "oneOf" in propose_tool["inputSchema"]["properties"]["ops"]["items"], propose_tool
+
+        stale_prop = json.loads(send("tools/call", dict(
+            name="propose_changes",
+            arguments=dict(reason="stale check", ops=[dict(op="update_section", section="overview", base_version="00000000", append="- extra")])
+        ), 18)["content"][0]["text"])
+        assert stale_prop["status"] == "stale" and stale_prop["conflict"]["current_base_version"] == ov_sec["base_version"], stale_prop
+
+        fake_pat = "ghp_" + ("X9y8Z7" * 6)
+        secret_res = send("tools/call", dict(
+            name="add_clip",
+            arguments=dict(text=f"Leaked token {fake_pat}")
+        ), 19)
+        secret_payload = json.loads(secret_res["content"][0]["text"])
+        assert secret_res["isError"] and secret_payload["status"] == "secret_detected" and fake_pat not in secret_res["content"][0]["text"], secret_res
+
+        print("PASS MCP discovery, context delivery, office extraction, validation, v2.1 enhancements, client identity and activity privacy")
     finally:
         server.terminate()
         server.wait(timeout=5)

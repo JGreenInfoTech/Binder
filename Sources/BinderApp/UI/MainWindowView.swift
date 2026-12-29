@@ -720,6 +720,9 @@ struct MainWindowView: View {
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(section.title).lineLimit(1).fontWeight(.medium)
+                        if let purpose = section.purpose, !purpose.isEmpty {
+                            Text(purpose).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                        }
                         Text("~\(section.estimatedTokens.formatted()) tokens")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -730,7 +733,7 @@ struct MainWindowView: View {
                             .accessibilityLabel("Unsaved changes")
                     }
                 }
-                .help(section.title)
+                .help(section.purpose.map { "\(section.title) — \($0)" } ?? section.title)
                 .padding(.vertical, 5)
                 .tag(section.slug)
                 .contextMenu {
@@ -1476,6 +1479,7 @@ private struct NewSectionSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var title: String = ""
+    @State private var purpose: String = ""
     @State private var style: SectionStyle = .prose
 
     var body: some View {
@@ -1484,6 +1488,9 @@ private struct NewSectionSheet: View {
                 .font(.headline)
 
             TextField("Section title (e.g. Systems, Runbooks, Company)", text: $title)
+                .textFieldStyle(.roundedBorder)
+
+            TextField("1-line purpose for agents (optional)", text: $purpose)
                 .textFieldStyle(.roundedBorder)
 
             Picker("Style", selection: $style) {
@@ -1496,7 +1503,7 @@ private struct NewSectionSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Add") {
-                    appState.addSection(project: projectSlug, title: title, style: style)
+                    appState.addSection(project: projectSlug, title: title, style: style, purpose: purpose)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -1504,7 +1511,7 @@ private struct NewSectionSheet: View {
             }
         }
         .padding(BinderTheme.spacingLG)
-        .frame(width: 380)
+        .frame(width: 400)
     }
 }
 
@@ -1515,27 +1522,38 @@ private struct RenameSectionSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var title: String
+    @State private var purpose: String
 
     init(appState: BinderAppState, projectSlug: String, section: SectionContent) {
         self.appState = appState
         self.projectSlug = projectSlug
         self.section = section
         _title = State(initialValue: section.title)
+        _purpose = State(initialValue: section.purpose ?? "")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: BinderTheme.spacingMD) {
-            Text("Rename Section")
+            Text("Edit Section")
                 .font(.headline)
 
             TextField("Section title", text: $title)
+                .textFieldStyle(.roundedBorder)
+
+            TextField("1-line purpose for agents (optional)", text: $purpose)
                 .textFieldStyle(.roundedBorder)
 
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Save") {
-                    appState.renameSection(project: projectSlug, section: section.slug, newTitle: title)
+                    appState.renameSection(
+                        project: projectSlug,
+                        section: section.slug,
+                        newTitle: title,
+                        newPurpose: purpose,
+                        updatePurpose: true
+                    )
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -1543,6 +1561,6 @@ private struct RenameSectionSheet: View {
             }
         }
         .padding(BinderTheme.spacingLG)
-        .frame(width: 360)
+        .frame(width: 390)
     }
 }

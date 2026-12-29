@@ -10,15 +10,25 @@ public struct SectionDefinition: Codable, Sendable, Equatable {
     public var slug: String
     public var title: String
     public var style: SectionStyle?
+    public var purpose: String?
 
-    public init(slug: String, title: String, style: SectionStyle? = nil) {
+    public init(slug: String, title: String, style: SectionStyle? = nil, purpose: String? = nil) {
         self.slug = slug
         self.title = title
         self.style = style
+        let cleanPurpose = purpose?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.purpose = (cleanPurpose?.isEmpty ?? true) ? nil : cleanPurpose
     }
 
     public var effectiveStyle: SectionStyle {
         style ?? .prose
+    }
+
+    public var normalizedPurpose: String? {
+        guard let trimmed = purpose?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }
 
@@ -43,15 +53,32 @@ public enum PolicyLevel: String, Codable, Sendable, Equatable, Comparable {
 public struct ContextPackInclude: Sendable, Equatable {
     public var slug: String
     public var lastCount: Int?
+    public var heading: String?
 
-    public init(slug: String, lastCount: Int? = nil) {
+    public init(slug: String, lastCount: Int? = nil, heading: String? = nil) {
         self.slug = slug
         self.lastCount = lastCount
+        let cleanHeading = heading?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.heading = (cleanHeading?.isEmpty ?? true) ? nil : cleanHeading
     }
 
-    /// Parses entries like `"overview"` or `"decisions(last 10)"`.
+    public var isWildcard: Bool {
+        slug == "*"
+    }
+
+    /// Parses entries like `"*"`, `"overview"`, `"decisions(last 10)"`, or `"references#Hatz M365 MCP Bridge"`.
     public static func parse(_ raw: String) -> ContextPackInclude {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "*" {
+            return ContextPackInclude(slug: "*")
+        }
+        if let hashIdx = trimmed.firstIndex(of: "#") {
+            let slugPart = String(trimmed[..<hashIdx]).trimmingCharacters(in: .whitespaces)
+            let headingPart = String(trimmed[trimmed.index(after: hashIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !slugPart.isEmpty, !headingPart.isEmpty {
+                return ContextPackInclude(slug: slugPart, lastCount: nil, heading: headingPart)
+            }
+        }
         guard let openIdx = trimmed.firstIndex(of: "("),
               trimmed.hasSuffix(")") else {
             return ContextPackInclude(slug: trimmed, lastCount: nil)
@@ -71,6 +98,9 @@ public struct ContextPackInclude: Sendable, Equatable {
     }
 
     public var rawSpec: String {
+        if let heading, !heading.isEmpty {
+            return "\(slug)#\(heading)"
+        }
         if let lastCount {
             return "\(slug)(last \(lastCount))"
         }
@@ -110,6 +140,7 @@ public struct ProjectPolicies: Sendable, Equatable {
         "archive_clips": .ask,
         "update_section": .ask,
         "create_section": .ask,
+        "set_preset": .ask,
         "delete": .alwaysAsk
     ]
 

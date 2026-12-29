@@ -23,6 +23,7 @@ struct ProjectSettingsSheet: View {
         ("update_section", "Update section"),
         ("create_section", "Create section"),
         ("reorder_sections", "Reorder sections"),
+        ("set_preset", "Manage presets"),
         ("delete", "Delete")
     ]
 
@@ -38,9 +39,9 @@ struct ProjectSettingsSheet: View {
         _includeText = State(initialValue: config.contextPack.include.joined(separator: ", "))
         _allowPreciseTokens = State(initialValue: config.preciseTokenCounting ?? true)
         var ops: [String: PolicyLevel] = [:]
-        for (key, _) in [
-            ("add_clip", ""), ("file_clip", ""), ("archive_clips", ""),
-            ("update_section", ""), ("create_section", ""), ("reorder_sections", ""), ("delete", "")
+        for key in [
+            "add_clip", "file_clip", "archive_clips",
+            "update_section", "create_section", "reorder_sections", "set_preset", "delete"
         ] {
             ops[key] = config.policies.policy(forOperation: key)
         }

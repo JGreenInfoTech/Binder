@@ -9,6 +9,8 @@ public enum BinderError: Error, LocalizedError, Sendable, Equatable {
     case staleVersion(section: String, expected: String, actual: String)
     case editTargetNotFound(section: String, target: String)
     case editTargetAmbiguous(section: String, target: String, count: Int)
+    case headingNotFound(section: String, heading: String, available: [String])
+    case headingAmbiguous(section: String, heading: String, count: Int)
     case invalidIdentifier(kind: String, value: String)
     case invalidFrontmatter(String)
     case invalidProjectConfig(String)
@@ -33,7 +35,12 @@ public enum BinderError: Error, LocalizedError, Sendable, Equatable {
         case .editTargetNotFound(let section, let target):
             return "Could not find target text in section '\(section)': \(target.prefix(60))"
         case .editTargetAmbiguous(let section, let target, let count):
-            return "Target text matched \(count) times in section '\(section)'; provide more surrounding context: \(target.prefix(60))"
+            return "Target text matched \(count) times in section '\(section)'; provide more surrounding context or set replace_all: true: \(target.prefix(60))"
+        case .headingNotFound(let section, let heading, let available):
+            let list = available.isEmpty ? "(none)" : available.joined(separator: ", ")
+            return "Heading '\(heading)' not found in section '\(section)'. Available headings: \(list)"
+        case .headingAmbiguous(let section, let heading, let count):
+            return "Heading '\(heading)' matched \(count) times in section '\(section)'; include '#' level prefix to disambiguate"
         case .invalidIdentifier(let kind, let value):
             return "Invalid \(kind) identifier '\(value)' (allowed: letters, digits, '-' and '_')"
         case .invalidFrontmatter(let reason):

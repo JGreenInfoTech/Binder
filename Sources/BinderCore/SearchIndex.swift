@@ -6,13 +6,22 @@ public struct SearchHit: Codable, Sendable, Equatable {
     public var kind: String // "section" | "inbox" | "archive"
     public var id: String   // section slug or clip ID
     public var title: String
+    public var heading: String?
     public var snippet: String
 
-    public init(project: String, kind: String, id: String, title: String, snippet: String) {
+    public init(
+        project: String,
+        kind: String,
+        id: String,
+        title: String,
+        snippet: String,
+        heading: String? = nil
+    ) {
         self.project = project
         self.kind = kind
         self.id = id
         self.title = title
+        self.heading = heading
         self.snippet = snippet
     }
 }
@@ -324,7 +333,21 @@ extension BinderStore {
         }
 
         let index = SQLiteSearchIndex(dbURL: indexSQLiteURL)
-        if let ftsHits = index.searchReadOnly(query: trimmed, project: project, limit: limit, includeArchive: includeArchive) {
+        if var ftsHits = index.searchReadOnly(query: trimmed, project: project, limit: limit, includeArchive: includeArchive) {
+            var sectionCache: [String: SectionContent] = [:]
+            for idx in ftsHits.indices where ftsHits[idx].kind == "section" {
+                let key = "\(ftsHits[idx].project)::\(ftsHits[idx].id)"
+                if sectionCache[key] == nil {
+                    sectionCache[key] = try? readSection(project: ftsHits[idx].project, section: ftsHits[idx].id)
+                }
+                if let sec = sectionCache[key] {
+                    ftsHits[idx].heading = SectionOperations.findEnclosingHeading(
+                        in: sec.content,
+                        query: trimmed,
+                        snippet: ftsHits[idx].snippet
+                    )
+                }
+            }
             return ftsHits
         }
 
@@ -342,13 +365,23 @@ extension BinderStore {
             let sections = try readAllSections(project: slug)
             let filedClipIDs = SQLiteSearchIndex.extractFiledClipIDs(from: sections)
             for (_, section) in sections.sorted(by: { $0.key < $1.key }) {
-                if let snippet = makeSnippet(in: section.content, needle: needle) ?? makeSnippet(in: section.title, needle: needle) {
+                if let (snippet, matchIndex) = makeSnippetWithLocation(in: section.content, needle: needle) {
+                    let enclosing = SectionOperations.enclosingHeading(in: section.content, forMatchAt: matchIndex)
+                    hits.append(SearchHit(
+                        project: slug,
+                        kind: "section",
+                        id: section.slug,
+                        title: section.title,
+                        snippet: snippet,
+                        heading: enclosing
+                    ))
+                } else if let (snippet, _) = makeSnippetWithLocation(in: section.title, needle: needle) {
                     hits.append(SearchHit(project: slug, kind: "section", id: section.slug, title: section.title, snippet: snippet))
                 }
             }
             for clip in try listInbox(project: slug) {
                 let haystack = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
-                if let snippet = makeSnippet(in: haystack, needle: needle) {
+                if let (snippet, _) = makeSnippetWithLocation(in: haystack, needle: needle) {
                     hits.append(SearchHit(project: slug, kind: "inbox", id: clip.id, title: clip.sourceTitle ?? clip.sourceURL ?? clip.id, snippet: snippet))
                 }
             }
@@ -356,7 +389,7 @@ extension BinderStore {
                 for clip in try listArchive(project: slug) {
                     if clip.kind == .text && filedClipIDs.contains(clip.id) { continue }
                     let haystack = [clip.note, clip.body].compactMap { $0 }.joined(separator: "\n")
-                    if let snippet = makeSnippet(in: haystack, needle: needle) {
+                    if let (snippet, _) = makeSnippetWithLocation(in: haystack, needle: needle) {
                         hits.append(SearchHit(project: slug, kind: "archive", id: clip.id, title: clip.sourceTitle ?? clip.sourceURL ?? clip.id, snippet: snippet))
                     }
                 }
@@ -366,13 +399,13 @@ extension BinderStore {
         return Array(hits.prefix(max(1, limit)))
     }
 
-    private func makeSnippet(in text: String, needle: String) -> String? {
+    private func makeSnippetWithLocation(in text: String, needle: String) -> (snippet: String, matchStart: String.Index)? {
         guard let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
         let start = text.index(range.lowerBound, offsetBy: -60, limitedBy: text.startIndex) ?? text.startIndex
         let end = text.index(range.upperBound, offsetBy: 100, limitedBy: text.endIndex) ?? text.endIndex
         let rawSlice = String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
         let prefix = start > text.startIndex ? "…" : ""
         let suffix = end < text.endIndex ? "…" : ""
-        return "\(prefix)\(rawSlice)\(suffix)"
+        return ("\(prefix)\(rawSlice)\(suffix)", range.lowerBound)
     }
 }

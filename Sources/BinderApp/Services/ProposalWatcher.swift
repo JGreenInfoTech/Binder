@@ -276,7 +276,8 @@ final class ProposalWatcher {
             try? queue.writeResult(ProposalResult(
                 id: record.id,
                 status: .stale,
-                error: preview.staleReason
+                error: preview.staleReason,
+                conflict: preview.conflict
             ))
             refreshAllRecordsAsync()
             onError?(preview.staleReason ?? "Proposal is now stale.")
@@ -336,7 +337,8 @@ final class ProposalWatcher {
                 id: req.id,
                 status: .stale,
                 decidedAt: now,
-                error: preview.staleReason
+                error: preview.staleReason,
+                conflict: preview.conflict
             ))
             return false
         }

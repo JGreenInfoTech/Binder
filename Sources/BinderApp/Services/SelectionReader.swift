@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import BinderCore
 import Foundation
 
 public struct CapturedInput: Sendable, Equatable {
@@ -31,23 +32,8 @@ public struct CapturedInput: Sendable, Equatable {
 }
 
 enum SecretDetector {
-    private static let patterns: [(label: String, regex: String)] = [
-        ("Anthropic API key", #"sk-ant-[A-Za-z0-9\-_]{20,}"#),
-        ("OpenAI-style secret key", #"\bsk-[A-Za-z0-9]{20,}\b"#),
-        ("GitHub personal access token", #"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b"#),
-        ("GitHub fine-grained token", #"\bgithub_pat_[A-Za-z0-9_]{30,}\b"#),
-        ("AWS access key ID", #"\bAKIA[0-9A-Z]{16}\b"#),
-        ("Private key block", #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#),
-        ("Bearer token", #"Bearer\s+[A-Za-z0-9\-_\.=]{24,}"#)
-    ]
-
     static func detect(in text: String) -> String? {
-        for (label, pattern) in patterns {
-            if text.range(of: pattern, options: .regularExpression) != nil {
-                return "Looks like this selection contains a \(label)."
-            }
-        }
-        return nil
+        SecretScanner.detectWarning(in: text)
     }
 }
 

@@ -55,6 +55,11 @@
 - About and version diagnostics, local history retries and manual Sync Now, Finder folder estimates and unavailable attachment counts.
 - [Agent context guide](AGENT_CONTEXT.md), optional recipe usage descriptions, MCP discovery, local activity and project instruction generator. Keep the guide current when changing these features.
 - Native XLSX/DOCX extraction (`OfficeDocumentExtractor`), MCP validation & proposal UX hardening (readable decoding errors, required `base_version` on section deletes, created IDs/slugs on applied proposals, section listing in `list_projects`, active 1-hour approval visibility & revocation UI, log slice manifest coverage, filed-clip search deduplication, and one-click context removal across Inbox, Archived clips, and Files without ever deleting original files outside Binder).
+- **v2.1 Agent Workflow & MCP Enhancements**:
+  - `base_version` propagation in `get_context_pack` headers/manifest, `list_projects` section catalog (`purpose`, `estimated_tokens`, `base_version`), and `propose_changes` / `get_proposal` (`section_versions`), plus 1-turn `stale` conflict payloads (`expected_base_version`, `current_base_version`, `current_content`) and opt-in `allow_rebase`.
+  - Proactive `[due: YYYY-MM-DD]` / `<!-- due: YYYY-MM-DD -->` reminder scanning surfaced at the top of `get_context_pack` (with fence & inline-code exclusion and configurable lookahead).
+  - Additive `update_section` operations (`prepend_after_title`, `append`, `insert_under_heading`), opt-in `replace_all: true` on `edits`, discriminated `oneOf` JSON Schema for `propose_changes.ops`, and `set_preset` / `linked_to_cwd`.
+  - Explicit manifest skip reasons (`not in recipe` vs `over budget`), `include_all: true` / `"*"` wildcards, `section#Heading` recipes, duplicate H1 normalization & demotion, batched `read_section` (`sections: [...]`), `heading` / `toc_only` sub-section reads, enclosing `heading` on `search` hits, and pre-commit `SecretScanner` guardrails with `.alwaysAsk` review escalation.
 
 ## Next verification and open work
 

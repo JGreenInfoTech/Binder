@@ -539,14 +539,15 @@ final class BinderAppState {
         }
     }
 
-    func addSection(project slug: String, title: String, style: SectionStyle) {
+    func addSection(project slug: String, title: String, style: SectionStyle, purpose: String? = nil) {
         do {
             let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanTitle.isEmpty else { return }
             let (_, touched) = try store.createSection(
                 project: slug,
                 title: cleanTitle,
-                style: style == .log ? .log : nil
+                style: style == .log ? .log : nil,
+                purpose: purpose
             )
             _ = try git.commit(paths: touched, actor: "user", reason: "Add section \(cleanTitle)")
             externalEditWatcher.refreshBaseline()
@@ -557,9 +558,15 @@ final class BinderAppState {
         }
     }
 
-    func renameSection(project slug: String, section sectionSlug: String, newTitle: String) {
+    func renameSection(project slug: String, section sectionSlug: String, newTitle: String, newPurpose: String? = nil, updatePurpose: Bool = false) {
         do {
-            let path = try store.renameSection(project: slug, section: sectionSlug, newTitle: newTitle)
+            let path = try store.renameSection(
+                project: slug,
+                section: sectionSlug,
+                newTitle: newTitle,
+                newPurpose: newPurpose,
+                updatePurpose: updatePurpose
+            )
             _ = try git.commit(paths: [path], actor: "user", reason: "Rename section \(sectionSlug) to \(newTitle)")
             externalEditWatcher.refreshBaseline()
             reindexProjectInBackground(slug)

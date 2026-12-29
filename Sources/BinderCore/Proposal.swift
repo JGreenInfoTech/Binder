@@ -3,6 +3,7 @@ import Foundation
 public enum DeleteTarget: Codable, Sendable, Equatable {
     case section(String)
     case clip(String)
+    case preset(String)
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -11,10 +12,12 @@ public enum DeleteTarget: Codable, Sendable, Equatable {
             self = .section(String(raw.dropFirst("section:".count)))
         } else if raw.hasPrefix("clip:") {
             self = .clip(String(raw.dropFirst("clip:".count)))
+        } else if raw.hasPrefix("preset:") {
+            self = .preset(String(raw.dropFirst("preset:".count)))
         } else {
             throw DecodingError.dataCorruptedError(
                 in: container,
-                debugDescription: "Delete target must start with 'section:' or 'clip:', got '\(raw)'"
+                debugDescription: "Delete target must start with 'section:', 'clip:', or 'preset:', got '\(raw)'"
             )
         }
     }
@@ -26,6 +29,8 @@ public enum DeleteTarget: Codable, Sendable, Equatable {
             try container.encode("section:\(slug)")
         case .clip(let id):
             try container.encode("clip:\(id)")
+        case .preset(let name):
+            try container.encode("preset:\(name)")
         }
     }
 }
@@ -34,9 +39,19 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
     case addClip(text: String, source: String?, note: String?)
     case fileClip(clipID: String, section: String, position: String?)
     case archiveClips(clipIDs: [String])
-    case createSection(title: String, after: String?, style: SectionStyle? = nil, content: String? = nil)
-    case updateSection(section: String, baseVersion: String, content: String?, edits: [SectionEdit]?)
+    case createSection(title: String, after: String?, style: SectionStyle? = nil, purpose: String? = nil, content: String? = nil)
+    case updateSection(
+        section: String,
+        baseVersion: String,
+        content: String? = nil,
+        edits: [SectionEdit]? = nil,
+        prependAfterTitle: String? = nil,
+        append: String? = nil,
+        insertUnderHeading: HeadingInsertion? = nil,
+        allowRebase: Bool? = nil
+    )
     case reorderSections(order: [String])
+    case setPreset(name: String, budgetTokens: Int?, include: [String]?, whenToUse: String?, delete: Bool? = nil)
     case delete(target: DeleteTarget, baseVersion: String?)
 
     public var opName: String {
@@ -47,6 +62,7 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
         case .createSection: return "create_section"
         case .updateSection: return "update_section"
         case .reorderSections: return "reorder_sections"
+        case .setPreset: return "set_preset"
         case .delete: return "delete"
         }
     }
@@ -56,14 +72,14 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
         switch self {
         case .fileClip(_, let section, _):
             return [section]
-        case .updateSection(let section, _, _, _):
+        case .updateSection(let section, _, _, _, _, _, _, _):
             return [section]
         case .delete(let target, _):
             if case .section(let slug) = target {
                 return [slug]
             }
             return []
-        case .addClip, .archiveClips, .createSection, .reorderSections:
+        case .addClip, .archiveClips, .createSection, .reorderSections, .setPreset:
             return []
         }
     }
@@ -73,9 +89,21 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
         case text, source, note
         case clipID = "clip_id"
         case clipIDs = "clip_ids"
-        case section, position, title, after, style
+        case section, position, title, after, style, purpose
         case baseVersion = "base_version"
-        case content, edits, order, target
+        case content, edits
+        case prependAfterTitle = "prepend_after_title"
+        case prepend
+        case append
+        case insertUnderHeading = "insert_under_heading"
+        case allowRebase = "allow_rebase"
+        case order, target
+        case name
+        case budgetTokens = "budget_tokens"
+        case budget
+        case include
+        case whenToUse = "when_to_use"
+        case delete
     }
 
     public init(from decoder: Decoder) throws {
@@ -101,17 +129,75 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
                 title: try c.decode(String.self, forKey: .title),
                 after: try c.decodeIfPresent(String.self, forKey: .after),
                 style: try c.decodeIfPresent(SectionStyle.self, forKey: .style),
+                purpose: try c.decodeIfPresent(String.self, forKey: .purpose),
                 content: try c.decodeIfPresent(String.self, forKey: .content)
             )
         case "update_section":
+            let section = try c.decode(String.self, forKey: .section)
+            let baseVersion = try c.decode(String.self, forKey: .baseVersion)
+            let content = try c.decodeIfPresent(String.self, forKey: .content)
+            let edits = try c.decodeIfPresent([SectionEdit].self, forKey: .edits)
+            let explicitPrepend = try c.decodeIfPresent(String.self, forKey: .prependAfterTitle)
+            let aliasPrepend = try c.decodeIfPresent(String.self, forKey: .prepend)
+            if explicitPrepend != nil && aliasPrepend != nil {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .prependAfterTitle,
+                    in: c,
+                    debugDescription: "Provide either 'prepend_after_title' or 'prepend', not both"
+                )
+            }
+            let prependVal = explicitPrepend ?? aliasPrepend
+            let append = try c.decodeIfPresent(String.self, forKey: .append)
+            let insertUnderHeading = try c.decodeIfPresent(HeadingInsertion.self, forKey: .insertUnderHeading)
+            let allowRebase = try c.decodeIfPresent(Bool.self, forKey: .allowRebase)
+
+            let modeCount = [
+                content != nil,
+                edits != nil,
+                prependVal != nil,
+                append != nil,
+                insertUnderHeading != nil
+            ].filter { $0 }.count
+            if modeCount == 0 {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .op,
+                    in: c,
+                    debugDescription: "update_section requires exactly one of 'content', 'edits', 'prepend_after_title', 'append', or 'insert_under_heading'"
+                )
+            }
+            if modeCount > 1 {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .op,
+                    in: c,
+                    debugDescription: "update_section accepts only one of 'content', 'edits', 'prepend_after_title', 'append', or 'insert_under_heading'"
+                )
+            }
             self = .updateSection(
-                section: try c.decode(String.self, forKey: .section),
-                baseVersion: try c.decode(String.self, forKey: .baseVersion),
-                content: try c.decodeIfPresent(String.self, forKey: .content),
-                edits: try c.decodeIfPresent([SectionEdit].self, forKey: .edits)
+                section: section,
+                baseVersion: baseVersion,
+                content: content,
+                edits: edits,
+                prependAfterTitle: prependVal,
+                append: append,
+                insertUnderHeading: insertUnderHeading,
+                allowRebase: allowRebase
             )
         case "reorder_sections":
             self = .reorderSections(order: try c.decode([String].self, forKey: .order))
+        case "set_preset":
+            let name = try c.decode(String.self, forKey: .name)
+            let budgetTokens = try c.decodeIfPresent(Int.self, forKey: .budgetTokens)
+                ?? (try c.decodeIfPresent(Int.self, forKey: .budget))
+            let include = try c.decodeIfPresent([String].self, forKey: .include)
+            let whenToUse = try c.decodeIfPresent(String.self, forKey: .whenToUse)
+            let isDelete = try c.decodeIfPresent(Bool.self, forKey: .delete)
+            self = .setPreset(
+                name: name,
+                budgetTokens: budgetTokens,
+                include: include,
+                whenToUse: whenToUse,
+                delete: isDelete
+            )
         case "delete":
             self = .delete(
                 target: try c.decode(DeleteTarget.self, forKey: .target),
@@ -140,18 +226,29 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
             try c.encodeIfPresent(position, forKey: .position)
         case .archiveClips(let clipIDs):
             try c.encode(clipIDs, forKey: .clipIDs)
-        case .createSection(let title, let after, let style, let content):
+        case .createSection(let title, let after, let style, let purpose, let content):
             try c.encode(title, forKey: .title)
             try c.encodeIfPresent(after, forKey: .after)
             try c.encodeIfPresent(style, forKey: .style)
+            try c.encodeIfPresent(purpose, forKey: .purpose)
             try c.encodeIfPresent(content, forKey: .content)
-        case .updateSection(let section, let baseVersion, let content, let edits):
+        case .updateSection(let section, let baseVersion, let content, let edits, let prependAfterTitle, let append, let insertUnderHeading, let allowRebase):
             try c.encode(section, forKey: .section)
             try c.encode(baseVersion, forKey: .baseVersion)
             try c.encodeIfPresent(content, forKey: .content)
             try c.encodeIfPresent(edits, forKey: .edits)
+            try c.encodeIfPresent(prependAfterTitle, forKey: .prependAfterTitle)
+            try c.encodeIfPresent(append, forKey: .append)
+            try c.encodeIfPresent(insertUnderHeading, forKey: .insertUnderHeading)
+            try c.encodeIfPresent(allowRebase, forKey: .allowRebase)
         case .reorderSections(let order):
             try c.encode(order, forKey: .order)
+        case .setPreset(let name, let budgetTokens, let include, let whenToUse, let isDelete):
+            try c.encode(name, forKey: .name)
+            try c.encodeIfPresent(budgetTokens, forKey: .budgetTokens)
+            try c.encodeIfPresent(include, forKey: .include)
+            try c.encodeIfPresent(whenToUse, forKey: .whenToUse)
+            try c.encodeIfPresent(isDelete, forKey: .delete)
         case .delete(let target, let baseVersion):
             try c.encode(target, forKey: .target)
             try c.encodeIfPresent(baseVersion, forKey: .baseVersion)
@@ -211,6 +308,32 @@ public struct CreatedSectionInfo: Codable, Sendable, Equatable {
     }
 }
 
+public struct StaleConflictInfo: Codable, Sendable, Equatable {
+    public var section: String
+    public var expectedBaseVersion: String
+    public var currentBaseVersion: String
+    public var currentContent: String
+
+    private enum CodingKeys: String, CodingKey {
+        case section
+        case expectedBaseVersion = "expected_base_version"
+        case currentBaseVersion = "current_base_version"
+        case currentContent = "current_content"
+    }
+
+    public init(
+        section: String,
+        expectedBaseVersion: String,
+        currentBaseVersion: String,
+        currentContent: String
+    ) {
+        self.section = section
+        self.expectedBaseVersion = expectedBaseVersion
+        self.currentBaseVersion = currentBaseVersion
+        self.currentContent = currentContent
+    }
+}
+
 public struct ProposalResult: Codable, Sendable, Equatable {
     public var id: String
     public var status: ProposalStatus
@@ -220,6 +343,8 @@ public struct ProposalResult: Codable, Sendable, Equatable {
     public var error: String?
     public var createdClips: [String]?
     public var createdSections: [CreatedSectionInfo]?
+    public var sectionVersions: [String: String]?
+    public var conflict: StaleConflictInfo?
 
     public init(
         id: String,
@@ -229,7 +354,9 @@ public struct ProposalResult: Codable, Sendable, Equatable {
         decidedAt: Date = Date(),
         error: String? = nil,
         createdClips: [String]? = nil,
-        createdSections: [CreatedSectionInfo]? = nil
+        createdSections: [CreatedSectionInfo]? = nil,
+        sectionVersions: [String: String]? = nil,
+        conflict: StaleConflictInfo? = nil
     ) {
         self.id = id
         self.status = status
@@ -239,19 +366,25 @@ public struct ProposalResult: Codable, Sendable, Equatable {
         self.error = error
         self.createdClips = createdClips
         self.createdSections = createdSections
+        self.sectionVersions = sectionVersions
+        self.conflict = conflict
     }
 }
 
 public enum PolicyEvaluator {
     /// Returns the strictest PolicyLevel across all operations and touched sections.
     /// Counts `add_clip` operations in BOTH the recent 1-hour history AND the current request so a single
-    /// batched proposal cannot bypass `clipBurstLimit`.
+    /// batched proposal cannot bypass `clipBurstLimit`, and escalates proposals containing detected secrets
+    /// to `.alwaysAsk` so they never auto-apply without explicit human inspection.
     public static func effectivePolicy(
         for request: ProposalRequest,
         policies: ProjectPolicies,
         recentAutoAppliedClips: Int = 0,
         clipBurstLimit: Int = 20
     ) -> PolicyLevel {
+        if !SecretScanner.scanRequest(request).isEmpty {
+            return .alwaysAsk
+        }
         let clipsInRequest = request.ops.reduce(0) { count, op in
             if case .addClip = op { return count + 1 }
             return count

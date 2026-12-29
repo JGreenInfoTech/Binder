@@ -81,7 +81,7 @@ struct ReviewPanelView: View {
         guard let item = currentItem, item.request.ops.count == 1 else { return false }
         switch item.request.ops[0] {
         case .addClip: return true
-        case .updateSection(_, _, let content, _): return content != nil
+        case .updateSection(_, _, let content, _, _, _, _, _): return content != nil
         default: return false
         }
     }
@@ -92,6 +92,9 @@ struct ReviewPanelView: View {
                 VStack(alignment: .leading, spacing: BinderTheme.spacingMD) {
                     headerRow(item)
                     reasonRow(item)
+                    if !item.preview.secretFindings.isEmpty {
+                        secretWarningBanner(item.preview.secretFindings)
+                    }
 
                     if isEditing {
                         TextEditor(text: $editedText)
@@ -187,6 +190,21 @@ struct ReviewPanelView: View {
             .font(BinderTheme.bodyFont)
             .foregroundStyle(BinderTheme.textPrimary)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func secretWarningBanner(_ findings: [SecretFinding]) -> some View {
+        let kinds = Array(Set(findings.map(\.kind))).sorted().joined(separator: ", ")
+        return HStack(alignment: .top, spacing: BinderTheme.spacingSM) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .foregroundStyle(BinderTheme.warningText)
+            Text("Potential secret detected (\(kinds)). Verify or redact before approving.")
+                .font(BinderTheme.captionFont.weight(.medium))
+                .foregroundStyle(BinderTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(BinderTheme.spacingSM)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(BinderTheme.warningBackground, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
     }
 
     private func diffList(_ item: PendingProposalItem) -> some View {
@@ -343,7 +361,7 @@ struct ReviewPanelView: View {
         switch op {
         case .addClip(let text, _, _):
             editedText = text
-        case .updateSection(_, _, let content, _):
+        case .updateSection(_, _, let content, _, _, _, _, _):
             editedText = content ?? ""
         default:
             editedText = ""
@@ -355,7 +373,7 @@ struct ReviewPanelView: View {
         switch op {
         case .addClip(_, let source, let note):
             return [.addClip(text: editedText, source: source, note: note)]
-        case .updateSection(let section, let baseVersion, _, _):
+        case .updateSection(let section, let baseVersion, _, _, _, _, _, _):
             return [.updateSection(section: section, baseVersion: baseVersion, content: editedText, edits: nil)]
         default:
             return nil

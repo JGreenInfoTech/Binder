@@ -3,10 +3,46 @@ import Foundation
 public struct SectionEdit: Codable, Sendable, Equatable {
     public var find: String
     public var replace: String
+    public var replaceAll: Bool?
 
-    public init(find: String, replace: String) {
+    private enum CodingKeys: String, CodingKey {
+        case find
+        case replace
+        case replaceAll = "replace_all"
+    }
+
+    public init(find: String, replace: String, replaceAll: Bool? = nil) {
         self.find = find
         self.replace = replace
+        self.replaceAll = replaceAll
+    }
+}
+
+public struct HeadingInsertion: Codable, Sendable, Equatable {
+    public var heading: String
+    public var position: String?
+    public var text: String
+
+    public init(heading: String, position: String? = nil, text: String) {
+        self.heading = heading
+        self.position = position
+        self.text = text
+    }
+}
+
+public struct MarkdownHeading: Sendable, Equatable {
+    public var level: Int
+    public var rawLine: String
+    public var title: String
+    public var lineIndex: Int
+    public var endLineIndex: Int
+
+    public init(level: Int, rawLine: String, title: String, lineIndex: Int, endLineIndex: Int) {
+        self.level = level
+        self.rawLine = rawLine
+        self.title = title
+        self.lineIndex = lineIndex
+        self.endLineIndex = endLineIndex
     }
 }
 
@@ -15,6 +51,7 @@ public struct SectionContent: Sendable, Equatable, Identifiable {
     public var slug: String
     public var title: String
     public var style: SectionStyle
+    public var purpose: String?
     public var content: String
     public var baseVersion: String
     public var estimatedTokens: Int
@@ -24,11 +61,13 @@ public struct SectionContent: Sendable, Equatable, Identifiable {
         title: String,
         style: SectionStyle,
         content: String,
-        estimatedTokens: Int
+        estimatedTokens: Int,
+        purpose: String? = nil
     ) {
         self.slug = slug
         self.title = title
         self.style = style
+        self.purpose = purpose
         self.content = content
         self.baseVersion = BinderUtilities.versionHash(for: content)
         self.estimatedTokens = estimatedTokens
@@ -49,7 +88,7 @@ public struct LogEntry: Sendable, Equatable {
 
 public enum SectionOperations {
     /// Applies search-and-replace hunks sequentially to section content.
-    /// Rejects targets that match zero times or more than once to avoid ambiguous edits.
+    /// Rejects targets that match zero times, or more than once unless `edit.replaceAll == true`.
     public static func applyEdits(_ edits: [SectionEdit], to content: String, sectionSlug: String) throws -> String {
         var result = content
         for edit in edits {
@@ -65,12 +104,384 @@ public enum SectionOperations {
             if matches.isEmpty {
                 throw BinderError.editTargetNotFound(section: sectionSlug, target: edit.find)
             }
-            if matches.count > 1 {
+            if matches.count > 1 && edit.replaceAll != true {
                 throw BinderError.editTargetAmbiguous(section: sectionSlug, target: edit.find, count: matches.count)
             }
-            result.replaceSubrange(matches[0], with: edit.replace)
+            for range in matches.reversed() {
+                result.replaceSubrange(range, with: edit.replace)
+            }
         }
         return result
+    }
+
+    /// Checks whether every surgical `find` hunk matches uniquely on `content` over disjoint ranges
+    /// and can be applied cleanly without overlap. Used for opt-in `allow_rebase` concurrency recovery.
+    public static func canCleanlyRebaseEdits(_ edits: [SectionEdit], onto content: String) -> Bool {
+        guard !edits.isEmpty else { return false }
+        var matchedRanges: [Range<String.Index>] = []
+        for edit in edits {
+            guard edit.replaceAll != true, !edit.find.isEmpty else { return false }
+            var found: [Range<String.Index>] = []
+            var start = content.startIndex
+            while let r = content.range(of: edit.find, range: start..<content.endIndex) {
+                found.append(r)
+                start = r.upperBound
+            }
+            guard found.count == 1 else { return false }
+            let range = found[0]
+            if matchedRanges.contains(where: { $0.overlaps(range) }) {
+                return false
+            }
+            matchedRanges.append(range)
+        }
+        return (try? applyEdits(edits, to: content, sectionSlug: "_rebase")) != nil
+    }
+
+    /// Inserts `addition` immediately after a leading `# <Title>` line if present, or at the top of the section.
+    public static func prependAfterTitle(_ addition: String, to content: String) -> String {
+        let cleanAddition = trimVerticalNewlines(addition)
+        guard !cleanAddition.isEmpty else { return content }
+
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let trimmedExisting = trimVerticalNewlines(normalized)
+        guard !trimmedExisting.isEmpty else {
+            return cleanAddition + "\n"
+        }
+
+        let lines = trimmedExisting.components(separatedBy: "\n")
+        if let first = lines.first, first.trimmingCharacters(in: .whitespaces).hasPrefix("# ") {
+            let rest = trimVerticalNewlines(lines.dropFirst().joined(separator: "\n"))
+            if rest.isEmpty {
+                return first + "\n\n" + cleanAddition + "\n"
+            }
+            return first + "\n\n" + cleanAddition + "\n\n" + rest + "\n"
+        }
+        return cleanAddition + "\n\n" + trimmedExisting + "\n"
+    }
+
+    /// Appends `addition` cleanly to the end of a section, keeping consecutive markdown list items tight
+    /// and separating prose/heading blocks with a single blank line.
+    public static func appendMarkdown(_ addition: String, to content: String) -> String {
+        let cleanAddition = trimVerticalNewlines(addition)
+        guard !cleanAddition.isEmpty else { return content }
+
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let trimmedExisting = trimVerticalNewlines(normalized)
+        guard !trimmedExisting.isEmpty else {
+            return cleanAddition + "\n"
+        }
+
+        let lastExistingLine = trimmedExisting.components(separatedBy: "\n").last ?? ""
+        let firstNewLine = cleanAddition.components(separatedBy: "\n").first ?? ""
+        let separator = (isListLine(lastExistingLine) && isListLine(firstNewLine)) ? "\n" : "\n\n"
+        return trimmedExisting + separator + cleanAddition + "\n"
+    }
+
+    /// Inserts `insertion.text` at the `"top"` or `"bottom"` (default) of the target heading's subtree.
+    public static func insertUnderHeading(_ insertion: HeadingInsertion, in content: String, sectionSlug: String) throws -> String {
+        let pos = (insertion.position ?? "bottom").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard pos == "top" || pos == "bottom" else {
+            throw BinderError.invalidOperation("insert_under_heading position must be 'top' or 'bottom', got '\(pos)'")
+        }
+        let cleanAddition = trimVerticalNewlines(insertion.text)
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let headings = parseHeadings(in: normalized)
+        let target = try matchHeading(insertion.heading, in: headings, sectionSlug: sectionSlug)
+        guard !cleanAddition.isEmpty else { return content }
+
+        let lines = normalized.components(separatedBy: "\n")
+        let beforeAndHeading = Array(lines[0...target.lineIndex])
+        let subtreeBodyLines = Array(lines[(target.lineIndex + 1)..<target.endLineIndex])
+        let afterSubtreeLines = Array(lines[target.endLineIndex..<lines.count])
+
+        let subtreeBody = trimVerticalNewlines(subtreeBodyLines.joined(separator: "\n"))
+        let afterBody = trimVerticalNewlines(afterSubtreeLines.joined(separator: "\n"))
+
+        let newSubtreeBody: String
+        if subtreeBody.isEmpty {
+            newSubtreeBody = cleanAddition
+        } else if pos == "top" {
+            let firstBodyLine = subtreeBody.components(separatedBy: "\n").first ?? ""
+            let lastAddLine = cleanAddition.components(separatedBy: "\n").last ?? ""
+            let sep = (isListLine(lastAddLine) && isListLine(firstBodyLine)) ? "\n" : "\n\n"
+            newSubtreeBody = cleanAddition + sep + subtreeBody
+        } else {
+            let lastBodyLine = subtreeBody.components(separatedBy: "\n").last ?? ""
+            let firstAddLine = cleanAddition.components(separatedBy: "\n").first ?? ""
+            let sep = (isListLine(lastBodyLine) && isListLine(firstAddLine)) ? "\n" : "\n\n"
+            newSubtreeBody = subtreeBody + sep + cleanAddition
+        }
+
+        let headPart = trimVerticalNewlines(beforeAndHeading.joined(separator: "\n"))
+        var assembled = headPart + "\n\n" + newSubtreeBody
+        if !afterBody.isEmpty {
+            assembled += "\n\n" + afterBody
+        }
+        return assembled + "\n"
+    }
+
+    // MARK: - Heading Parsing, Sub-Section Extraction & Search Attribution
+
+    /// Parses all fence-aware ATX Markdown headings (`#` through `######`) and their subtree line ranges.
+    public static func parseHeadings(in markdown: String) -> [MarkdownHeading] {
+        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var rawHeadings: [(level: Int, rawLine: String, title: String, lineIndex: Int)] = []
+        var activeFence: String?
+
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let fence = fenceMarker(in: trimmed) {
+                if let current = activeFence {
+                    if trimmed.hasPrefix(current) {
+                        activeFence = nil
+                    }
+                } else {
+                    activeFence = fence
+                }
+                continue
+            }
+            guard activeFence == nil else { continue }
+
+            if let parsed = parseATXHeadingLine(trimmed) {
+                rawHeadings.append((parsed.level, trimmed, parsed.title, idx))
+            }
+        }
+
+        var result: [MarkdownHeading] = []
+        for (i, h) in rawHeadings.enumerated() {
+            var endIdx = lines.count
+            for next in rawHeadings[(i + 1)...] {
+                if next.level <= h.level {
+                    endIdx = next.lineIndex
+                    break
+                }
+            }
+            result.append(MarkdownHeading(
+                level: h.level,
+                rawLine: h.rawLine,
+                title: h.title,
+                lineIndex: h.lineIndex,
+                endLineIndex: endIdx
+            ))
+        }
+        return result
+    }
+
+    /// Extracts a single ATX heading and its full nested subtree.
+    public static func extractHeadingSubtree(
+        from markdown: String,
+        heading query: String,
+        sectionSlug: String
+    ) throws -> (heading: MarkdownHeading, content: String) {
+        let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+        let headings = parseHeadings(in: normalized)
+        let matched = try matchHeading(query, in: headings, sectionSlug: sectionSlug)
+        let lines = normalized.components(separatedBy: "\n")
+        let slice = lines[matched.lineIndex..<matched.endLineIndex].joined(separator: "\n")
+        let cleaned = trimVerticalNewlines(slice)
+        return (matched, cleaned.isEmpty ? "" : cleaned + "\n")
+    }
+
+    /// Builds a Markdown heading outline (Table of Contents) with estimated token counts per heading subtree.
+    public static func buildTableOfContents(from markdown: String, estimator: TokenEstimator) -> String {
+        let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+        let headings = parseHeadings(in: normalized)
+        guard !headings.isEmpty else {
+            return "_(No headings in section)_\n"
+        }
+        let lines = normalized.components(separatedBy: "\n")
+        let minLevel = headings.map(\.level).min() ?? 1
+        var out: [String] = []
+        for h in headings {
+            let subtree = lines[h.lineIndex..<h.endLineIndex].joined(separator: "\n")
+            let tokens = estimator.estimate(subtree)
+            let indent = String(repeating: "  ", count: max(0, h.level - minLevel))
+            let hashes = String(repeating: "#", count: h.level)
+            out.append("\(indent)- `\(hashes) \(h.title)` (~\(tokens) tokens)")
+        }
+        return out.joined(separator: "\n") + "\n"
+    }
+
+    /// Finds the nearest enclosing sub-section heading (`##`..`######`) at a character index in `markdown`.
+    public static func enclosingHeading(in markdown: String, forMatchAt matchIndex: String.Index) -> String? {
+        let prefix = markdown[..<matchIndex]
+        let matchLine = prefix.reduce(into: 0) { count, ch in
+            if ch == "\n" { count += 1 }
+        }
+        let headings = parseHeadings(in: markdown)
+        return headings
+            .filter { $0.level >= 2 && $0.lineIndex <= matchLine && matchLine < $0.endLineIndex }
+            .last?
+            .rawLine
+    }
+
+    /// Resolves the nearest enclosing `##`..`######` heading for a search hit (works for both FTS5 snippets and multi-term queries).
+    public static func findEnclosingHeading(in markdown: String, query: String, snippet: String?) -> String? {
+        let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+        let headings = parseHeadings(in: normalized).filter { $0.level >= 2 }
+        guard !headings.isEmpty else { return nil }
+
+        // 1. Direct contiguous match of query
+        if let range = normalized.range(of: query, options: .caseInsensitive),
+           let exact = enclosingHeading(in: normalized, forMatchAt: range.lowerBound) {
+            return exact
+        }
+
+        let lines = normalized.components(separatedBy: "\n")
+
+        // 2. Match stripped FTS5 snippet span against heading subtrees (preferring deepest heading)
+        if let snippet, !snippet.isEmpty {
+            let cleanSnippet = snippet
+                .replacingOccurrences(of: "[", with: "")
+                .replacingOccurrences(of: "]", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "… \t\n"))
+            if !cleanSnippet.isEmpty {
+                for h in headings.reversed() {
+                    let subtreeFlat = lines[h.lineIndex..<h.endLineIndex]
+                        .joined(separator: " ")
+                    if subtreeFlat.range(of: cleanSnippet, options: .caseInsensitive) != nil {
+                        return h.rawLine
+                    }
+                }
+            }
+        }
+
+        // 3. Score tokenized query terms across heading subtrees (tie-breaking toward deepest heading)
+        let terms = query
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard !terms.isEmpty else { return nil }
+
+        var bestHeading: MarkdownHeading?
+        var bestScore = 0
+        for h in headings {
+            let subtree = lines[h.lineIndex..<h.endLineIndex].joined(separator: "\n")
+            let hits = terms.reduce(0) { acc, term in
+                acc + (subtree.range(of: term, options: .caseInsensitive) != nil ? 1 : 0)
+            }
+            if hits > 0 {
+                // Prefer subtrees matching more distinct query terms, and deeper (more specific) nested headings on ties.
+                let score = hits * 10 + h.level
+                if score >= bestScore {
+                    bestScore = score
+                    bestHeading = h
+                }
+            }
+        }
+        return bestHeading?.rawLine
+    }
+
+    private static func matchHeading(
+        _ rawQuery: String,
+        in headings: [MarkdownHeading],
+        sectionSlug: String
+    ) throws -> MarkdownHeading {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw BinderError.invalidOperation("Heading query cannot be empty")
+        }
+
+        let explicit = parseATXHeadingLine(trimmed)
+        let targetNorm = normalizeHeadingComparisonKey(explicit?.title ?? trimmed)
+
+        let candidates: [MarkdownHeading]
+        if let explicit {
+            candidates = headings.filter {
+                $0.level == explicit.level && normalizeHeadingComparisonKey($0.title) == targetNorm
+            }
+        } else {
+            let subHeadings = headings.filter { $0.level >= 2 && normalizeHeadingComparisonKey($0.title) == targetNorm }
+            if !subHeadings.isEmpty {
+                candidates = subHeadings
+            } else {
+                let allExact = headings.filter { normalizeHeadingComparisonKey($0.title) == targetNorm }
+                if !allExact.isEmpty {
+                    candidates = allExact
+                } else {
+                    // Fall back to unambiguous case-insensitive prefix match (e.g. "1. Version Propagation" or "Hatz M365")
+                    candidates = headings.filter {
+                        $0.level >= 2 && normalizeHeadingComparisonKey($0.title).hasPrefix(targetNorm)
+                    }
+                }
+            }
+        }
+
+        if candidates.isEmpty {
+            throw BinderError.headingNotFound(
+                section: sectionSlug,
+                heading: trimmed,
+                available: headings.map(\.rawLine)
+            )
+        }
+        if candidates.count > 1 {
+            throw BinderError.headingAmbiguous(section: sectionSlug, heading: trimmed, count: candidates.count)
+        }
+        return candidates[0]
+    }
+
+    private static func parseATXHeadingLine(_ trimmedLine: String) -> (level: Int, title: String)? {
+        var hashes = 0
+        for ch in trimmedLine {
+            if ch == "#" { hashes += 1 } else { break }
+        }
+        guard (1...6).contains(hashes) else { return nil }
+        let afterHashes = trimmedLine.dropFirst(hashes)
+        guard afterHashes.first == " " || afterHashes.first == "\t" else { return nil }
+        var title = afterHashes.trimmingCharacters(in: .whitespaces)
+        // Strip optional trailing ATX closing hashes (`## Title ##`)
+        while title.hasSuffix("#") {
+            let dropped = String(title.dropLast())
+            if dropped.isEmpty || dropped.last == " " || dropped.last == "\t" {
+                title = dropped.trimmingCharacters(in: .whitespaces)
+                break
+            } else {
+                title = dropped
+            }
+        }
+        guard !title.isEmpty else { return nil }
+        return (hashes, title)
+    }
+
+    private static func normalizeHeadingComparisonKey(_ title: String) -> String {
+        let stripped = title.replacingOccurrences(of: "`", with: "")
+        return stripped
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    private static func fenceMarker(in trimmedLine: String) -> String? {
+        if trimmedLine.hasPrefix("```") { return "```" }
+        if trimmedLine.hasPrefix("~~~") { return "~~~" }
+        return nil
+    }
+
+    private static func trimVerticalNewlines(_ text: String) -> String {
+        var lines = text.components(separatedBy: "\n")
+        while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeFirst()
+        }
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func isListLine(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("+ ") {
+            return true
+        }
+        // Numbered list item like `1. Foo`
+        if let dotIdx = t.firstIndex(of: "."), dotIdx > t.startIndex {
+            let prefix = t[..<dotIdx]
+            let after = t[t.index(after: dotIdx)...]
+            if prefix.allSatisfy({ $0.isASCII && $0.isNumber }) && after.hasPrefix(" ") {
+                return true
+            }
+        }
+        return false
     }
 
     private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic"]

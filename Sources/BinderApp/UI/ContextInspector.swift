@@ -19,9 +19,10 @@ struct ContextInspector: View {
         var definition: SectionDefinition
         var enabled: Bool
         var recent: Int
+        var heading: String?
         var id: String { definition.slug }
         var spec: String {
-            ContextPackInclude(slug: id, lastCount: recent > 0 ? recent : nil).rawSpec
+            ContextPackInclude(slug: id, lastCount: recent > 0 ? recent : nil, heading: heading).rawSpec
         }
     }
 
@@ -207,13 +208,14 @@ struct ContextInspector: View {
         budget = String(value.budget)
         var ordered: [Row] = []
         var seen = Set<String>()
-        for item in value.parsedIncludes {
+        let expandedIncludes = ContextPackBuilder.expandIncludeSpecs(value.parsedIncludes, sections: config.sections)
+        for item in expandedIncludes {
             guard let def = config.sections.first(where: { $0.slug == item.slug }),
                   seen.insert(item.slug).inserted else { continue }
-            ordered.append(Row(definition: def, enabled: true, recent: item.lastCount ?? 0))
+            ordered.append(Row(definition: def, enabled: true, recent: item.lastCount ?? 0, heading: item.heading))
         }
         for def in config.sections where seen.insert(def.slug).inserted {
-            ordered.append(Row(definition: def, enabled: false, recent: 0))
+            ordered.append(Row(definition: def, enabled: false, recent: 0, heading: nil))
         }
         rows = ordered
         revision += 1

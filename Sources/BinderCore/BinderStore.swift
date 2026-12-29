@@ -1,5 +1,30 @@
 import Foundation
 
+public struct ProjectSectionSummary: Codable, Sendable, Equatable {
+    public var slug: String
+    public var title: String
+    public var style: SectionStyle
+    public var purpose: String?
+    public var estimatedTokens: Int
+    public var baseVersion: String
+
+    public init(
+        slug: String,
+        title: String,
+        style: SectionStyle,
+        purpose: String? = nil,
+        estimatedTokens: Int,
+        baseVersion: String
+    ) {
+        self.slug = slug
+        self.title = title
+        self.style = style
+        self.purpose = purpose
+        self.estimatedTokens = estimatedTokens
+        self.baseVersion = baseVersion
+    }
+}
+
 public struct ProjectSummary: Sendable, Equatable {
     public var slug: String
     public var name: String
@@ -7,6 +32,7 @@ public struct ProjectSummary: Sendable, Equatable {
     public var repo: String?
     public var sectionCount: Int
     public var sections: [SectionDefinition] = []
+    public var sectionSummaries: [ProjectSectionSummary] = []
     public var inboxCount: Int
     public var totalTokens: Int
     public var defaultRecipe: ContextPackRecipe
@@ -19,6 +45,7 @@ public struct ProjectSummary: Sendable, Equatable {
         repo: String?,
         sectionCount: Int,
         sections: [SectionDefinition] = [],
+        sectionSummaries: [ProjectSectionSummary] = [],
         inboxCount: Int,
         totalTokens: Int,
         defaultRecipe: ContextPackRecipe = ContextPackRecipe(),
@@ -30,6 +57,7 @@ public struct ProjectSummary: Sendable, Equatable {
         self.repo = repo
         self.sectionCount = sectionCount
         self.sections = sections
+        self.sectionSummaries = sectionSummaries
         self.inboxCount = inboxCount
         self.totalTokens = totalTokens
         self.defaultRecipe = defaultRecipe
@@ -187,6 +215,17 @@ public final class BinderStore: Sendable {
             let sections = try readAllSections(project: slug, config: config)
             let sectionTokens = sections.values.reduce(0) { $0 + $1.estimatedTokens }
             let inboxTokens = inbox.reduce(0) { $0 + ($1.contentTokens ?? 0) }
+            let summaries: [ProjectSectionSummary] = config.sections.map { def in
+                let loaded = sections[def.slug]
+                return ProjectSectionSummary(
+                    slug: def.slug,
+                    title: def.title,
+                    style: def.effectiveStyle,
+                    purpose: def.normalizedPurpose,
+                    estimatedTokens: loaded?.estimatedTokens ?? 0,
+                    baseVersion: loaded?.baseVersion ?? BinderUtilities.versionHash(for: "")
+                )
+            }
             return ProjectSummary(
                 slug: slug,
                 name: config.name,
@@ -194,6 +233,7 @@ public final class BinderStore: Sendable {
                 repo: config.repo,
                 sectionCount: config.sections.count,
                 sections: config.sections,
+                sectionSummaries: summaries,
                 inboxCount: inbox.count,
                 totalTokens: sectionTokens + inboxTokens,
                 defaultRecipe: config.contextPack,
@@ -203,30 +243,41 @@ public final class BinderStore: Sendable {
     }
 
     /// Resolves a project slug by matching `workingDirectory` (walking up parent directories to any git root)
-    /// against each project's `repo` field in `project.yaml`.
+    /// against each project's `repo` field in `project.yaml` (supporting both local directory paths and Git remote URLs).
     public func detectProject(forWorkingDirectory workingDirectory: URL) throws -> String? {
         let candidateDir = workingDirectory.standardizedFileURL.resolvingSymlinksInPath()
         let slugs = try listProjectSlugs()
 
-        // Map standardized repo URL -> project slug
-        var repoMap: [(url: URL, slug: String)] = []
+        var localRepoMap: [(url: URL, slug: String)] = []
+        var remoteRepoMap: [(remoteKey: String, slug: String)] = []
         for slug in slugs {
             let config = try loadProjectConfig(slug: slug)
-            if let repo = config.repo, !repo.isEmpty {
-                let expanded = BinderUtilities.expandPath(repo).resolvingSymlinksInPath()
-                repoMap.append((expanded, slug))
+            if let repo = config.repo?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty {
+                if let remoteKey = Self.normalizeGitRemoteKey(repo) {
+                    remoteRepoMap.append((remoteKey, slug))
+                } else {
+                    let expanded = BinderUtilities.expandPath(repo).resolvingSymlinksInPath()
+                    localRepoMap.append((expanded, slug))
+                }
             }
         }
-        guard !repoMap.isEmpty else { return nil }
+        guard !localRepoMap.isEmpty || !remoteRepoMap.isEmpty else { return nil }
 
         // Walk up from candidateDir toward filesystem root; stop after checking the enclosing git root if found.
         var current = candidateDir
         let fm = FileManager.default
         while true {
-            if let match = repoMap.first(where: { $0.url.path == current.path }) {
+            if let match = localRepoMap.first(where: { $0.url.path == current.path }) {
                 return match.slug
             }
-            if fm.fileExists(atPath: current.appendingPathComponent(".git").path) {
+            let dotGitURL = current.appendingPathComponent(".git")
+            if fm.fileExists(atPath: dotGitURL.path) {
+                if !remoteRepoMap.isEmpty {
+                    let localRemotes = Self.readNormalizedGitRemotes(atDotGit: dotGitURL)
+                    if let match = remoteRepoMap.first(where: { localRemotes.contains($0.remoteKey) }) {
+                        return match.slug
+                    }
+                }
                 break
             }
             let parent = current.deletingLastPathComponent()
@@ -236,6 +287,79 @@ public final class BinderStore: Sendable {
             current = parent
         }
         return nil
+    }
+
+    private static func normalizeGitRemoteKey(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        var hostAndPath: String?
+
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("ssh://") || lower.hasPrefix("git://") {
+            if let comps = URLComponents(string: trimmed), let host = comps.host, !host.isEmpty {
+                hostAndPath = host + comps.path
+            }
+        } else if lower.hasPrefix("git@"), let colonIdx = trimmed.firstIndex(of: ":") {
+            let hostStart = trimmed.index(trimmed.startIndex, offsetBy: 4)
+            let host = String(trimmed[hostStart..<colonIdx])
+            let path = String(trimmed[trimmed.index(after: colonIdx)...])
+            if !host.isEmpty && !path.isEmpty {
+                hostAndPath = host + "/" + path
+            }
+        }
+
+        guard var normalized = hostAndPath?.lowercased() else { return nil }
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        if normalized.hasSuffix(".git") {
+            normalized = String(normalized.dropLast(4))
+        }
+        while normalized.contains("//") {
+            normalized = normalized.replacingOccurrences(of: "//", with: "/")
+        }
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func readNormalizedGitRemotes(atDotGit dotGitURL: URL) -> Set<String> {
+        let fm = FileManager.default
+        var gitDir = dotGitURL
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: dotGitURL.path, isDirectory: &isDir), !isDir.boolValue,
+           let pointer = try? String(contentsOf: dotGitURL, encoding: .utf8) {
+            for line in pointer.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("gitdir:") {
+                    let rawDir = t.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+                    gitDir = URL(fileURLWithPath: rawDir, relativeTo: dotGitURL.deletingLastPathComponent()).standardizedFileURL
+                    break
+                }
+            }
+        }
+
+        var configURLs = [gitDir.appendingPathComponent("config")]
+        let commondirFile = gitDir.appendingPathComponent("commondir")
+        if let commonRel = (try? String(contentsOf: commondirFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !commonRel.isEmpty {
+            let commonDir = URL(fileURLWithPath: commonRel, relativeTo: gitDir).standardizedFileURL
+            configURLs.append(commonDir.appendingPathComponent("config"))
+        }
+
+        var keys = Set<String>()
+        for cfgURL in configURLs {
+            guard let text = try? String(contentsOf: cfgURL, encoding: .utf8) else { continue }
+            for line in text.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.lowercased().hasPrefix("url"),
+                      let eq = trimmed.firstIndex(of: "=") else { continue }
+                let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                if let key = normalizeGitRemoteKey(value) {
+                    keys.insert(key)
+                }
+            }
+        }
+        return keys
     }
 
     // MARK: - Clips
@@ -486,7 +610,8 @@ public final class BinderStore: Sendable {
             title: def.title,
             style: def.effectiveStyle,
             content: content,
-            estimatedTokens: estimator.estimate(content)
+            estimatedTokens: estimator.estimate(content),
+            purpose: def.normalizedPurpose
         )
     }
 
@@ -508,7 +633,10 @@ public final class BinderStore: Sendable {
         section sectionSlug: String,
         baseVersion: String,
         newContent: String? = nil,
-        edits: [SectionEdit]? = nil
+        edits: [SectionEdit]? = nil,
+        prependAfterTitle: String? = nil,
+        append: String? = nil,
+        insertUnderHeading: HeadingInsertion? = nil
     ) throws -> String {
         let current = try readSection(project: slug, section: sectionSlug)
         guard current.baseVersion == baseVersion else {
@@ -520,8 +648,14 @@ public final class BinderStore: Sendable {
             updated = newContent
         } else if let edits {
             updated = try SectionOperations.applyEdits(edits, to: current.content, sectionSlug: sectionSlug)
+        } else if let prependAfterTitle {
+            updated = SectionOperations.prependAfterTitle(prependAfterTitle, to: current.content)
+        } else if let append {
+            updated = SectionOperations.appendMarkdown(append, to: current.content)
+        } else if let insertUnderHeading {
+            updated = try SectionOperations.insertUnderHeading(insertUnderHeading, in: current.content, sectionSlug: sectionSlug)
         } else {
-            throw BinderError.invalidOperation("update_section requires either 'content' or 'edits'")
+            throw BinderError.invalidOperation("update_section requires one of 'content', 'edits', 'prepend_after_title', 'append', or 'insert_under_heading'")
         }
 
         let url = sectionFileURL(project: slug, section: sectionSlug)
@@ -534,6 +668,7 @@ public final class BinderStore: Sendable {
         title: String,
         slug customSlug: String? = nil,
         style: SectionStyle? = nil,
+        purpose: String? = nil,
         after afterSlug: String? = nil
     ) throws -> (definition: SectionDefinition, touchedPaths: [String]) {
         var config = try loadProjectConfig(slug: slug)
@@ -542,7 +677,7 @@ public final class BinderStore: Sendable {
             throw BinderError.sectionAlreadyExists(project: slug, section: sectionSlug)
         }
 
-        let def = SectionDefinition(slug: sectionSlug, title: title, style: style)
+        let def = SectionDefinition(slug: sectionSlug, title: title, style: style, purpose: purpose)
         if let afterSlug, let idx = config.sections.firstIndex(where: { $0.slug == afterSlug }) {
             config.sections.insert(def, at: config.sections.index(after: idx))
         } else {
@@ -578,7 +713,13 @@ public final class BinderStore: Sendable {
         return try saveProjectConfig(config, slug: slug)
     }
 
-    public func renameSection(project slug: String, section sectionSlug: String, newTitle: String) throws -> String {
+    public func renameSection(
+        project slug: String,
+        section sectionSlug: String,
+        newTitle: String,
+        newPurpose: String? = nil,
+        updatePurpose: Bool = false
+    ) throws -> String {
         var config = try loadProjectConfig(slug: slug)
         guard let idx = config.sections.firstIndex(where: { $0.slug == sectionSlug }) else {
             throw BinderError.sectionNotFound(project: slug, section: sectionSlug)
@@ -588,6 +729,10 @@ public final class BinderStore: Sendable {
             throw BinderError.invalidOperation("Section title cannot be empty")
         }
         config.sections[idx].title = trimmed
+        if updatePurpose {
+            let cleanPurpose = newPurpose?.trimmingCharacters(in: .whitespacesAndNewlines)
+            config.sections[idx].purpose = (cleanPurpose?.isEmpty ?? true) ? nil : cleanPurpose
+        }
         return try saveProjectConfig(config, slug: slug)
     }
 
@@ -714,6 +859,9 @@ public final class BinderStore: Sendable {
         preset: String? = nil,
         budgetOverride: Int? = nil,
         includeOverride: [String]? = nil,
+        includeAll: Bool = false,
+        dueLookaheadDays: Int = ContextPackBuilder.defaultDueLookaheadDays,
+        timeZone: TimeZone = .current,
         builtAt: Date = Date()
     ) throws -> ContextPack {
         var config = try loadProjectConfig(slug: slug)
@@ -723,17 +871,27 @@ public final class BinderStore: Sendable {
             }
             config.contextPack = recipe
         }
+        let sections = try readAllSections(project: slug, config: config)
         if let includeOverride {
             let validSlugs = Set(config.sections.map(\.slug))
-            let unknown = includeOverride
-                .map { ContextPackInclude.parse($0).slug }
-                .filter { !validSlugs.contains($0) }
+            let parsed = includeOverride.map(ContextPackInclude.parse)
+            let unknown = parsed
+                .filter { !$0.isWildcard && !validSlugs.contains($0.slug) }
+                .map(\.slug)
             if !unknown.isEmpty {
                 let available = config.sections.map(\.slug).joined(separator: ", ")
                 throw BinderError.invalidOperation("Unknown section(s) in include: \(unknown.joined(separator: ", ")). Available: \(available)")
             }
+            for spec in parsed {
+                if let heading = spec.heading, let sec = sections[spec.slug] {
+                    _ = try SectionOperations.extractHeadingSubtree(
+                        from: sec.content,
+                        heading: heading,
+                        sectionSlug: spec.slug
+                    )
+                }
+            }
         }
-        let sections = try readAllSections(project: slug, config: config)
         let builder = ContextPackBuilder(estimator: estimator)
         return builder.build(
             projectSlug: slug,
@@ -741,6 +899,9 @@ public final class BinderStore: Sendable {
             sections: sections,
             budgetOverride: budgetOverride,
             includeOverride: includeOverride,
+            includeAll: includeAll,
+            dueLookaheadDays: dueLookaheadDays,
+            timeZone: timeZone,
             builtAt: builtAt
         )
     }

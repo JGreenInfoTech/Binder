@@ -52,6 +52,8 @@ public struct ProposalPreview: Sendable, Equatable {
     public let totalRemovedTokens: Int
     public let isStale: Bool
     public let staleReason: String?
+    public let conflict: StaleConflictInfo?
+    public let secretFindings: [SecretFinding]
 
     public init(
         proposalID: String,
@@ -60,7 +62,9 @@ public struct ProposalPreview: Sendable, Equatable {
         totalAddedTokens: Int,
         totalRemovedTokens: Int,
         isStale: Bool = false,
-        staleReason: String? = nil
+        staleReason: String? = nil,
+        conflict: StaleConflictInfo? = nil,
+        secretFindings: [SecretFinding] = []
     ) {
         self.proposalID = proposalID
         self.project = project
@@ -69,6 +73,8 @@ public struct ProposalPreview: Sendable, Equatable {
         self.totalRemovedTokens = totalRemovedTokens
         self.isStale = isStale
         self.staleReason = staleReason
+        self.conflict = conflict
+        self.secretFindings = secretFindings
     }
 }
 
@@ -141,11 +147,13 @@ public struct ProposalApplier: Sendable {
         var sectionsToWrite: [String: String] = [:]
         var sectionsToDelete: Set<String> = []
         var createdSectionSlugs: [String] = []
+        var mutatedSectionSlugs: Set<String> = []
         var newInboxClips: [Clip] = []
         var clipsToArchive: [String: URL] = [:]
         var clipsToDelete: [String: (url: URL, inArchive: Bool)] = [:]
         var managedFilesToDelete: [URL] = []
 
+        let secretFindings = SecretScanner.scanRequest(request)
         var opPreviews: [OperationPreview] = []
         var totalAdded = 0
         var totalRemoved = 0
@@ -237,7 +245,7 @@ public struct ProposalApplier: Sendable {
                     diffLines: []
                 ))
 
-            case .createSection(let title, let after, let style, let content):
+            case .createSection(let title, let after, let style, let purpose, let content):
                 let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmedTitle.isEmpty else {
                     throw BinderError.invalidOperation("create_section requires a non-empty 'title'")
@@ -248,7 +256,7 @@ public struct ProposalApplier: Sendable {
                     throw BinderError.sectionAlreadyExists(project: request.project, section: slug)
                 }
                 let effectiveStyle = (style == .log) ? SectionStyle.log : nil
-                let def = SectionDefinition(slug: slug, title: trimmedTitle, style: effectiveStyle)
+                let def = SectionDefinition(slug: slug, title: trimmedTitle, style: effectiveStyle, purpose: purpose)
                 if let after, !after.isEmpty {
                     guard let idx = workingConfig.sections.firstIndex(where: { $0.slug == after }) else {
                         let available = workingConfig.sections.map(\.slug).joined(separator: ", ")
@@ -281,37 +289,54 @@ public struct ProposalApplier: Sendable {
                 ))
                 totalAdded += addedTokens
 
-            case .updateSection(let sectionSlug, let baseVersion, let content, let edits):
+            case .updateSection(let sectionSlug, let baseVersion, let content, let edits, let prependAfterTitle, let append, let insertUnderHeading, let allowRebase):
                 try BinderUtilities.validateIdentifier(sectionSlug, kind: "section")
                 guard let currentContent = workingSections[sectionSlug],
                       let currentVersion = sectionVersions[sectionSlug],
                       let def = workingConfig.sections.first(where: { $0.slug == sectionSlug }) else {
                     throw BinderError.sectionNotFound(project: request.project, section: sectionSlug)
                 }
-                // Allow matching either current version OR empty baseVersion when updating a section created earlier in the same proposal.
+                // Allow matching either current version, empty baseVersion when updating a section created earlier in the same proposal,
+                // or opt-in safe rebase for additive / non-overlapping surgical edits against external changes.
                 let createdInSameProposal = createdSectionSlugs.contains(sectionSlug) && sectionsToWrite[sectionSlug] != nil
                 if currentVersion != baseVersion && !(createdInSameProposal && baseVersion.isEmpty) {
-                    let preview = ProposalPreview(
-                        proposalID: request.id,
-                        project: request.project,
-                        operations: opPreviews,
-                        totalAddedTokens: totalAdded,
-                        totalRemovedTokens: totalRemoved,
-                        isStale: true,
-                        staleReason: "Section '\(sectionSlug)' changed since read (expected \(baseVersion), actual \(currentVersion))"
-                    )
-                    return PlannedPlan(
-                        preview: preview,
-                        configChanged: false,
-                        finalConfig: workingConfig,
-                        sectionsToWrite: [:],
-                        sectionsToDelete: [],
-                        createdSections: [],
-                        newInboxClips: [],
-                        clipsToArchive: [:],
-                        clipsToDelete: [:],
-                        managedFilesToDelete: []
-                    )
+                    let isAdditive = (prependAfterTitle != nil || append != nil || insertUnderHeading != nil)
+                    let isSafeSurgical = (edits != nil && SectionOperations.canCleanlyRebaseEdits(edits!, onto: currentContent))
+                    let canRebase = (allowRebase == true)
+                        && !mutatedSectionSlugs.contains(sectionSlug)
+                        && (isAdditive || isSafeSurgical)
+
+                    if !canRebase {
+                        let conflict = StaleConflictInfo(
+                            section: sectionSlug,
+                            expectedBaseVersion: baseVersion,
+                            currentBaseVersion: currentVersion,
+                            currentContent: currentContent
+                        )
+                        let preview = ProposalPreview(
+                            proposalID: request.id,
+                            project: request.project,
+                            operations: opPreviews,
+                            totalAddedTokens: totalAdded,
+                            totalRemovedTokens: totalRemoved,
+                            isStale: true,
+                            staleReason: "Section '\(sectionSlug)' changed since read (expected \(baseVersion), actual \(currentVersion))",
+                            conflict: conflict,
+                            secretFindings: secretFindings
+                        )
+                        return PlannedPlan(
+                            preview: preview,
+                            configChanged: false,
+                            finalConfig: workingConfig,
+                            sectionsToWrite: [:],
+                            sectionsToDelete: [],
+                            createdSections: [],
+                            newInboxClips: [],
+                            clipsToArchive: [:],
+                            clipsToDelete: [:],
+                            managedFilesToDelete: []
+                        )
+                    }
                 }
 
                 let nextContent: String
@@ -319,14 +344,21 @@ public struct ProposalApplier: Sendable {
                     nextContent = content
                 } else if let edits {
                     nextContent = try SectionOperations.applyEdits(edits, to: currentContent, sectionSlug: sectionSlug)
+                } else if let prependAfterTitle {
+                    nextContent = SectionOperations.prependAfterTitle(prependAfterTitle, to: currentContent)
+                } else if let append {
+                    nextContent = SectionOperations.appendMarkdown(append, to: currentContent)
+                } else if let insertUnderHeading {
+                    nextContent = try SectionOperations.insertUnderHeading(insertUnderHeading, in: currentContent, sectionSlug: sectionSlug)
                 } else {
-                    throw BinderError.invalidOperation("update_section requires 'content' or 'edits'")
+                    throw BinderError.invalidOperation("update_section requires one of 'content', 'edits', 'prepend_after_title', 'append', or 'insert_under_heading'")
                 }
 
                 workingSections[sectionSlug] = nextContent
                 sectionVersions[sectionSlug] = BinderUtilities.versionHash(for: nextContent)
                 sectionsToWrite[sectionSlug] = nextContent
                 sectionsToDelete.remove(sectionSlug)
+                mutatedSectionSlugs.insert(sectionSlug)
 
                 let (added, removed, lines) = computeContextualDiff(before: currentContent, after: nextContent)
                 totalAdded += added
@@ -368,6 +400,84 @@ public struct ProposalApplier: Sendable {
                     diffLines: []
                 ))
 
+            case .setPreset(let rawName, let budgetTokens, let include, let whenToUse, let isDelete):
+                let presetName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !presetName.isEmpty else {
+                    throw BinderError.invalidOperation("set_preset requires a non-empty 'name'")
+                }
+                if isDelete == true {
+                    guard let removed = workingConfig.contextPresets.removeValue(forKey: presetName) else {
+                        throw BinderError.invalidOperation("Context preset '\(presetName)' not found")
+                    }
+                    configChanged = true
+                    let removedSummary = formatPresetDiffSummary(name: presetName, recipe: removed)
+                    opPreviews.append(OperationPreview(
+                        id: index,
+                        opName: op.opName,
+                        summary: "Delete context preset \"\(presetName)\"",
+                        addedTokens: 0,
+                        removedTokens: 0,
+                        diffLines: removedSummary.enumerated().map { DiffLine(id: $0.offset, kind: .removed, text: $0.element) }
+                    ))
+                } else {
+                    let existing = workingConfig.contextPresets[presetName]
+                    let resolvedBudget = budgetTokens ?? existing?.budget ?? workingConfig.contextPack.budget
+                    guard resolvedBudget >= 100 else {
+                        throw BinderError.invalidOperation("set_preset 'budget_tokens' must be at least 100 (got \(resolvedBudget))")
+                    }
+                    let resolvedInclude = include ?? existing?.include ?? workingConfig.contextPack.include
+                    let validSlugs = Set(workingConfig.sections.map(\.slug))
+                    for rawSpec in resolvedInclude {
+                        let parsed = ContextPackInclude.parse(rawSpec)
+                        guard parsed.isWildcard || validSlugs.contains(parsed.slug) else {
+                            let available = workingConfig.sections.map(\.slug).joined(separator: ", ")
+                            throw BinderError.invalidOperation("Unknown section '\(parsed.slug)' in set_preset include. Available: \(available)")
+                        }
+                        if let heading = parsed.heading, let secContent = workingSections[parsed.slug] {
+                            _ = try SectionOperations.extractHeadingSubtree(
+                                from: secContent,
+                                heading: heading,
+                                sectionSlug: parsed.slug
+                            )
+                        }
+                    }
+                    let resolvedGuidance: String?
+                    if let whenToUse {
+                        let trimmed = whenToUse.trimmingCharacters(in: .whitespacesAndNewlines)
+                        resolvedGuidance = trimmed.isEmpty ? nil : trimmed
+                    } else {
+                        resolvedGuidance = existing?.whenToUse
+                    }
+                    let nextRecipe = ContextPackRecipe(
+                        budget: resolvedBudget,
+                        include: resolvedInclude,
+                        whenToUse: resolvedGuidance
+                    )
+                    workingConfig.contextPresets[presetName] = nextRecipe
+                    configChanged = true
+
+                    var previewLines: [DiffLine] = []
+                    var lineID = 0
+                    if let existing {
+                        for l in formatPresetDiffSummary(name: presetName, recipe: existing) {
+                            previewLines.append(DiffLine(id: lineID, kind: .removed, text: l))
+                            lineID += 1
+                        }
+                    }
+                    for l in formatPresetDiffSummary(name: presetName, recipe: nextRecipe) {
+                        previewLines.append(DiffLine(id: lineID, kind: .added, text: l))
+                        lineID += 1
+                    }
+                    opPreviews.append(OperationPreview(
+                        id: index,
+                        opName: op.opName,
+                        summary: existing == nil ? "Create context preset \"\(presetName)\"" : "Update context preset \"\(presetName)\"",
+                        addedTokens: 0,
+                        removedTokens: 0,
+                        diffLines: previewLines
+                    ))
+                }
+
             case .delete(let target, let baseVersion):
                 switch target {
                 case .section(let sectionSlug):
@@ -381,6 +491,12 @@ public struct ProposalApplier: Sendable {
                         throw BinderError.invalidOperation("delete for 'section:\(sectionSlug)' requires 'base_version' from read_section")
                     }
                     if currentVersion != baseVersion {
+                        let conflict = StaleConflictInfo(
+                            section: sectionSlug,
+                            expectedBaseVersion: baseVersion,
+                            currentBaseVersion: currentVersion,
+                            currentContent: currentContent
+                        )
                         let preview = ProposalPreview(
                             proposalID: request.id,
                             project: request.project,
@@ -388,7 +504,9 @@ public struct ProposalApplier: Sendable {
                             totalAddedTokens: totalAdded,
                             totalRemovedTokens: totalRemoved,
                             isStale: true,
-                            staleReason: "Section '\(sectionSlug)' changed since read (expected \(baseVersion), actual \(currentVersion))"
+                            staleReason: "Section '\(sectionSlug)' changed since read (expected \(baseVersion), actual \(currentVersion))",
+                            conflict: conflict,
+                            secretFindings: secretFindings
                         )
                         return PlannedPlan(
                             preview: preview,
@@ -482,6 +600,22 @@ public struct ProposalApplier: Sendable {
                         removedTokens: entry.clip.tokens,
                         diffLines: diffLines
                     ))
+
+                case .preset(let rawName):
+                    let presetName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let removed = workingConfig.contextPresets.removeValue(forKey: presetName) else {
+                        throw BinderError.invalidOperation("Context preset '\(presetName)' not found")
+                    }
+                    configChanged = true
+                    let removedSummary = formatPresetDiffSummary(name: presetName, recipe: removed)
+                    opPreviews.append(OperationPreview(
+                        id: index,
+                        opName: op.opName,
+                        summary: "Delete context preset \"\(presetName)\"",
+                        addedTokens: 0,
+                        removedTokens: 0,
+                        diffLines: removedSummary.enumerated().map { DiffLine(id: $0.offset, kind: .removed, text: $0.element) }
+                    ))
                 }
             }
         }
@@ -497,7 +631,8 @@ public struct ProposalApplier: Sendable {
             project: request.project,
             operations: opPreviews,
             totalAddedTokens: totalAdded,
-            totalRemovedTokens: totalRemoved
+            totalRemovedTokens: totalRemoved,
+            secretFindings: secretFindings
         )
         return PlannedPlan(
             preview: preview,
@@ -577,7 +712,8 @@ public struct ProposalApplier: Sendable {
                 id: request.id,
                 status: .stale,
                 decidedAt: now,
-                error: plan.preview.staleReason
+                error: plan.preview.staleReason,
+                conflict: plan.preview.conflict
             )
         }
 
@@ -662,6 +798,10 @@ public struct ProposalApplier: Sendable {
             // Keep FTS5 search index fresh.
             try? SQLiteSearchIndex(dbURL: store.indexSQLiteURL).rebuild(from: store)
 
+            let updatedSectionVersions = Dictionary(
+                uniqueKeysWithValues: plan.sectionsToWrite.map { ($0.key, BinderUtilities.versionHash(for: $0.value)) }
+            )
+
             return ProposalResult(
                 id: request.id,
                 status: .applied,
@@ -669,7 +809,8 @@ public struct ProposalApplier: Sendable {
                 commitHash: commitHash,
                 decidedAt: now,
                 createdClips: plan.newInboxClips.isEmpty ? nil : plan.newInboxClips.map(\.id),
-                createdSections: plan.createdSections.isEmpty ? nil : plan.createdSections
+                createdSections: plan.createdSections.isEmpty ? nil : plan.createdSections,
+                sectionVersions: updatedSectionVersions.isEmpty ? nil : updatedSectionVersions
             )
         } catch {
             // Roll back all mutated files on error.
@@ -760,5 +901,17 @@ public struct ProposalApplier: Sendable {
         let addedTokens = store.estimator.estimate(addedText.joined(separator: "\n"))
         let removedTokens = store.estimator.estimate(removedText.joined(separator: "\n"))
         return (addedTokens, removedTokens, result)
+    }
+
+    private func formatPresetDiffSummary(name: String, recipe: ContextPackRecipe) -> [String] {
+        var lines = [
+            "preset: \(name)",
+            "  budget: \(recipe.budget)",
+            "  include: [\(recipe.include.joined(separator: ", "))]"
+        ]
+        if let hint = recipe.whenToUse, !hint.isEmpty {
+            lines.append("  when_to_use: \(hint)")
+        }
+        return lines
     }
 }

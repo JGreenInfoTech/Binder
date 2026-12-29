@@ -52,7 +52,12 @@ struct BinderCoreTestRunner {
             ("Trust grant inspection, revocation and expiration pruning", testTrustGrantVisibilityAndRevocation),
             ("Context pack manifest accuracy, log slice notes, heading dedup and line fallback", testContextPackManifestAccuracyHeadingsAndLineTruncation),
             ("Search deduplicates filed text clips and respects includeArchive", testSearchFiledClipDeduplicationAndIncludeArchive),
-            ("Removing clips and managed files cleans links and archive without touching external files", testCleanContextRemovalPreservesExternalFiles)
+            ("Removing clips and managed files cleans links and archive without touching external files", testCleanContextRemovalPreservesExternalFiles),
+            ("Version propagation, stale conflict payload, and opt-in surgical rebase", testVersionPropagationConflictRecoveryAndAutoRebase),
+            ("Due reminders, skip reasons, wildcards, and H1 normalization", testDueRemindersWildcardsSkipReasonsAndHeadingNormalization),
+            ("Additive section edits, replace_all, and update_section exclusivity", testAdditiveEditsReplaceAllAndExclusivity),
+            ("Heading subtrees, TOC, search heading attribution, and set_preset", testHeadingSubsectionsSearchAttributionAndPresets),
+            ("Pre-commit secret scanner, redaction exemption, and Always Ask escalation", testSecretScannerGuardrailAndRedactionExemption)
         ]
 
         var passed = 0
@@ -1377,5 +1382,468 @@ struct BinderCoreTestRunner {
         _ = try store.restoreClipToInbox(project: "removal-qa", clipID: txtClip.id)
         try expect(try store.listInbox(project: "removal-qa").map(\.id) == [txtClip.id])
         try expect(try store.listArchive(project: "removal-qa").isEmpty)
+    }
+
+    static func testVersionPropagationConflictRecoveryAndAutoRebase() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let git = GitRepository(rootURL: tempDir)
+        let applier = ProposalApplier(store: store, git: git)
+
+        let (slug, _, projectPaths) = try store.createProject(name: "Version QA")
+        let renamePath = try store.renameSection(
+            project: slug,
+            section: "architecture",
+            newTitle: "Client Agreements",
+            newPurpose: "Per-client SLAs and RMM variables",
+            updatePurpose: true
+        )
+        try git.commit(paths: projectPaths + [renamePath], actor: "user", reason: "Init")
+
+        // 1. listProjects includes full section catalog (purpose, estimatedTokens, baseVersion)
+        let summary = try store.listProjects().first!
+        let archSummary = summary.sectionSummaries.first { $0.slug == "architecture" }!
+        try expect(archSummary.title == "Client Agreements")
+        try expect(archSummary.purpose == "Per-client SLAs and RMM variables")
+        try expect(!archSummary.baseVersion.isEmpty && archSummary.estimatedTokens > 0)
+
+        // 2. Context pack includes base_version in headers & manifest + section purpose
+        let pack = try store.buildContextPack(project: slug)
+        let archManifest = pack.manifest.first { $0.slug == "architecture" }!
+        try expect(archManifest.baseVersion == archSummary.baseVersion)
+        try expect(archManifest.purpose == "Per-client SLAs and RMM variables")
+        try expect(pack.markdown.contains("`architecture` · v: `\(archSummary.baseVersion)`"))
+        try expect(pack.markdown.contains("base_version: `\(archSummary.baseVersion)`"))
+        try expect(pack.markdown.contains("Client Agreements — Per-client SLAs and RMM variables"))
+
+        // 3. Applied proposal returns updated sectionVersions
+        let oq0 = try store.readSection(project: slug, section: "open-questions")
+        let applyRes = applier.apply(ProposalRequest(
+            id: "p_ver0001", project: slug, agent: "agent-a", reason: "Seed open questions",
+            ops: [.updateSection(
+                section: "open-questions",
+                baseVersion: oq0.baseVersion,
+                content: "# Open questions\n\n- Item A: Pending\n- Item B: Pending\n"
+            )]
+        ))
+        try expect(applyRes.status == .applied)
+        let v1 = applyRes.sectionVersions?["open-questions"]
+        let oq1 = try store.readSection(project: slug, section: "open-questions")
+        try expect(v1 == oq1.baseVersion && v1 != oq0.baseVersion)
+
+        // 4. Concurrent edit makes v0/v1 stale: default fail-fast returns full conflict payload
+        let agentARes = applier.apply(ProposalRequest(
+            id: "p_ver0002", project: slug, agent: "agent-a", reason: "Complete Item A",
+            ops: [.updateSection(
+                section: "open-questions",
+                baseVersion: oq1.baseVersion,
+                edits: [SectionEdit(find: "- Item A: Pending", replace: "- Item A: Done")]
+            )]
+        ))
+        try expect(agentARes.status == .applied)
+        let v2 = agentARes.sectionVersions!["open-questions"]!
+
+        let staleRes = applier.apply(ProposalRequest(
+            id: "p_ver0003", project: slug, agent: "agent-b", reason: "Stale edit on v1",
+            ops: [.updateSection(
+                section: "open-questions",
+                baseVersion: oq1.baseVersion,
+                edits: [SectionEdit(find: "- Item B: Pending", replace: "- Item B: Done")]
+            )]
+        ))
+        try expect(staleRes.status == .stale)
+        try expect(staleRes.conflict?.section == "open-questions")
+        try expect(staleRes.conflict?.expectedBaseVersion == oq1.baseVersion)
+        try expect(staleRes.conflict?.currentBaseVersion == v2)
+        try expect(staleRes.conflict?.currentContent.contains("- Item A: Done") == true)
+
+        // 5. Opt-in allowRebase: true cleanly rebases non-overlapping unique edit (and additive append),
+        //    but still rejects conflicting edits whose target changed!
+        let rebasedRes = applier.apply(ProposalRequest(
+            id: "p_ver0004", project: slug, agent: "agent-b", reason: "Rebased edit on Item B",
+            ops: [.updateSection(
+                section: "open-questions",
+                baseVersion: oq1.baseVersion,
+                edits: [SectionEdit(find: "- Item B: Pending", replace: "- Item B: Done")],
+                allowRebase: true
+            )]
+        ))
+        try expect(rebasedRes.status == .applied)
+        let afterRebase = try store.readSection(project: slug, section: "open-questions")
+        try expect(afterRebase.content.contains("- Item A: Done") && afterRebase.content.contains("- Item B: Done"))
+
+        let conflictingRebase = applier.apply(ProposalRequest(
+            id: "p_ver0005", project: slug, agent: "agent-c", reason: "Conflicting rebase on Item A",
+            ops: [.updateSection(
+                section: "open-questions",
+                baseVersion: oq1.baseVersion,
+                edits: [SectionEdit(find: "- Item A: Pending", replace: "- Item A: Conflict")],
+                allowRebase: true
+            )]
+        ))
+        try expect(conflictingRebase.status == .stale && conflictingRebase.conflict?.currentBaseVersion == afterRebase.baseVersion)
+    }
+
+    static func testDueRemindersWildcardsSkipReasonsAndHeadingNormalization() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let (slug, _, _) = try store.createProject(name: "Reminder QA")
+
+        // Rename architecture title while file still has `# Architecture` + custom `# Nested H1` + code fence `# bash comment`
+        _ = try store.renameSection(project: slug, section: "architecture", newTitle: "Client Agreements")
+        let arch = try store.readSection(project: slug, section: "architecture")
+        _ = try store.updateSection(
+            project: slug, section: "architecture", baseVersion: arch.baseVersion,
+            newContent: """
+            # Architecture
+
+            Intro text.
+
+            # Custom Top Heading
+
+            ```bash
+            # keep comment untouched
+            echo "[due: 2026-12-29]"
+            ```
+            """
+        )
+
+        let oq = try store.readSection(project: slug, section: "open-questions")
+        _ = try store.updateSection(
+            project: slug, section: "open-questions", baseVersion: oq.baseVersion,
+            newContent: """
+            # Open Questions
+
+            - Lift temporary Datto AV exclusions <!-- due: 2026-12-30 -->
+            - [due: 2026-12-28] Overdue RMM audit follow-up
+            - [review: 2026-12-29] Due today Hatz check
+            - Far future task [due: 2027-02-15]
+            - Invalid calendar date [due: 2026-02-31]
+            - [x] Completed task [due: 2026-12-25]
+            - ~~Struck task [due: 2026-12-25]~~
+            - Syntax docs example `<!-- due: 2026-12-29 -->` and `[due: 2026-12-29]` should be ignored
+            """
+        )
+
+        let ref = try store.readSection(project: slug, section: "references")
+        _ = try store.updateSection(
+            project: slug, section: "references", baseVersion: ref.baseVersion,
+            newContent: "# References\n\nReference body marker REF_INCLUDED_999.\n"
+        )
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let builtAt = BinderUtilities.parseISO8601("2026-12-29T12:00:00Z")!
+
+        // 1. Default recipe: due banner (3 active items: 12-28 overdue, 12-29 today, 12-30 within 2d lookahead),
+        //    `references` skipped with `not_in_recipe`, and duplicate/nested H1s normalized!
+        let defaultPack = try store.buildContextPack(
+            project: slug,
+            dueLookaheadDays: 2,
+            timeZone: utc,
+            builtAt: builtAt
+        )
+        try expect(defaultPack.dueItems.count == 3, "Expected 3 due items, got \(defaultPack.dueItems)")
+        try expect(defaultPack.dueItems[0].dueDate == "2026-12-28" && defaultPack.dueItems[0].isOverdue)
+        try expect(defaultPack.dueItems[1].dueDate == "2026-12-29" && defaultPack.dueItems[1].isDueToday)
+        try expect(defaultPack.dueItems[2].dueDate == "2026-12-30" && !defaultPack.dueItems[2].isOverdue)
+        try expect(defaultPack.markdown.contains("> **Due / Review Items (3):**"))
+        try expect(!defaultPack.markdown.contains("Syntax docs example`"))
+
+        // H1 matching slug (`# Architecture` under `Client Agreements` / `architecture`) stripped;
+        // `# Custom Top Heading` demoted to `### Custom Top Heading`; bash `# keep comment untouched` preserved!
+        try expect(!defaultPack.markdown.contains("\n# Architecture\n"))
+        try expect(!defaultPack.markdown.contains("\n# Open Questions\n"))
+        try expect(defaultPack.markdown.contains("### Custom Top Heading"))
+        try expect(defaultPack.markdown.contains("# keep comment untouched"))
+
+        let refSkipped = defaultPack.manifest.first { $0.slug == "references" }!
+        try expect(refSkipped.status == .skipped && refSkipped.skipReason == .notInRecipe)
+        try expect(defaultPack.markdown.contains("skipped (not in recipe;"))
+
+        // 2. includeAll: true (and include: ["references", "*"]) pulls references without duplicating sections
+        let allPack = try store.buildContextPack(project: slug, includeAll: true, timeZone: utc, builtAt: builtAt)
+        try expect(allPack.markdown.contains("REF_INCLUDED_999"))
+        try expect(allPack.manifest.allSatisfy { $0.status == .included })
+
+        let wildcardPriority = try store.buildContextPack(
+            project: slug,
+            includeOverride: ["references", "*"],
+            timeZone: utc,
+            builtAt: builtAt
+        )
+        try expect(wildcardPriority.manifest.count == 5 && wildcardPriority.manifest.first?.slug == "references")
+
+        // 3. Tight budget distinguishes `over budget` from `not in recipe`
+        let tightPack = try store.buildContextPack(
+            project: slug,
+            budgetOverride: 160,
+            includeOverride: ["architecture", "open-questions"],
+            timeZone: utc,
+            builtAt: builtAt
+        )
+        let oqTight = tightPack.manifest.first { $0.slug == "open-questions" }!
+        let refTight = tightPack.manifest.first { $0.slug == "references" }!
+        try expect(oqTight.skipReason == .overBudget)
+        try expect(refTight.skipReason == .notInRecipe)
+    }
+
+    static func testAdditiveEditsReplaceAllAndExclusivity() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let git = GitRepository(rootURL: tempDir)
+        let applier = ProposalApplier(store: store, git: git)
+        let (slug, _, paths) = try store.createProject(name: "Additive QA")
+        try git.commit(paths: paths, actor: "user", reason: "Init")
+
+        // 1. prepend_after_title on log section (decisions)
+        let dec0 = try store.readSection(project: slug, section: "decisions")
+        let r1 = applier.apply(ProposalRequest(
+            id: "p_add0001", project: slug, agent: "agent", reason: "First decision",
+            ops: [.updateSection(section: "decisions", baseVersion: dec0.baseVersion, prependAfterTitle: "## 2026-12-28 — First\nPicked Swift 6.")]
+        ))
+        try expect(r1.status == .applied)
+        let r2 = applier.apply(ProposalRequest(
+            id: "p_add0002", project: slug, agent: "agent", reason: "Newer decision on top",
+            ops: [.updateSection(section: "decisions", baseVersion: r1.sectionVersions!["decisions"]!, prependAfterTitle: "## 2026-12-29 — Second\nAdded additive ops.")]
+        ))
+        try expect(r2.status == .applied)
+        let decFinal = try store.readSection(project: slug, section: "decisions").content
+        try expect(decFinal.hasPrefix("# Decisions\n\n## 2026-12-29 — Second"))
+        try expect(decFinal.range(of: "2026-12-29")!.lowerBound < decFinal.range(of: "2026-12-28")!.lowerBound)
+
+        // 2. append keeps consecutive bullets tight and prose separated
+        let oq0 = try store.readSection(project: slug, section: "open-questions")
+        let a1 = applier.apply(ProposalRequest(
+            id: "p_add0003", project: slug, agent: "agent", reason: "First bullet",
+            ops: [.updateSection(section: "open-questions", baseVersion: oq0.baseVersion, append: "- First bullet")]
+        ))
+        let a2 = applier.apply(ProposalRequest(
+            id: "p_add0004", project: slug, agent: "agent", reason: "Second bullet",
+            ops: [.updateSection(section: "open-questions", baseVersion: a1.sectionVersions!["open-questions"]!, append: "- Second bullet")]
+        ))
+        try expect(a2.status == .applied)
+        let oqFinal = try store.readSection(project: slug, section: "open-questions").content
+        try expect(oqFinal.contains("- First bullet\n- Second bullet\n"), "Expected tight bullet append, got:\n\(oqFinal)")
+
+        // 3. insert_under_heading (top & bottom) + replace_all
+        let ref0 = try store.readSection(project: slug, section: "references")
+        let seedRef = applier.apply(ProposalRequest(
+            id: "p_add0005", project: slug, agent: "agent", reason: "Seed headings",
+            ops: [.updateSection(
+                section: "references",
+                baseVersion: ref0.baseVersion,
+                content: """
+                # References
+
+                ## Connected MSP MCP Servers
+                - `datto-rmm`: status=draft
+
+                ## External Docs
+                - Spec link (status=draft)
+                """
+            )]
+        ))
+        let insBottom = applier.apply(ProposalRequest(
+            id: "p_add0006", project: slug, agent: "agent", reason: "Insert under Connected MSP MCP Servers",
+            ops: [
+                .updateSection(
+                    section: "references",
+                    baseVersion: seedRef.sectionVersions!["references"]!,
+                    insertUnderHeading: HeadingInsertion(heading: "## Connected MSP MCP Servers", position: "bottom", text: "- `hatz-m365`: status=draft")
+                )
+            ]
+        ))
+        try expect(insBottom.status == .applied)
+        let repAll = applier.apply(ProposalRequest(
+            id: "p_add0007", project: slug, agent: "agent", reason: "Promote all status=draft to status=live",
+            ops: [
+                .updateSection(
+                    section: "references",
+                    baseVersion: insBottom.sectionVersions!["references"]!,
+                    edits: [SectionEdit(find: "status=draft", replace: "status=live", replaceAll: true)]
+                )
+            ]
+        ))
+        try expect(repAll.status == .applied)
+        let refFinal = try store.readSection(project: slug, section: "references").content
+        try expect(!refFinal.contains("status=draft"))
+        try expect(refFinal.components(separatedBy: "status=live").count - 1 == 3)
+        // Verify `hatz-m365` was inserted BEFORE `## External Docs`
+        try expect(refFinal.range(of: "hatz-m365")!.lowerBound < refFinal.range(of: "## External Docs")!.lowerBound)
+
+        // 4. Missing heading reports available headings; mutually exclusive update_section modes rejected on decode
+        let badHeading = applier.apply(ProposalRequest(
+            id: "p_add0008", project: slug, agent: "agent", reason: "Bad heading",
+            ops: [.updateSection(
+                section: "references",
+                baseVersion: repAll.sectionVersions!["references"]!,
+                insertUnderHeading: HeadingInsertion(heading: "Nonexistent Heading", text: "x")
+            )]
+        ))
+        try expect(badHeading.status == .failed && (badHeading.error?.contains("Connected MSP MCP Servers") ?? false))
+
+        let mixedModesJSON = Data(#"[{"op":"update_section","section":"overview","base_version":"abc","content":"x","append":"y"}]"#.utf8)
+        var rejectedMixed = false
+        do {
+            _ = try JSONDecoder().decode([ProposalOperation].self, from: mixedModesJSON)
+        } catch is DecodingError {
+            rejectedMixed = true
+        }
+        try expect(rejectedMixed, "Expected update_section with both content and append to fail decoding")
+    }
+
+    static func testHeadingSubsectionsSearchAttributionAndPresets() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let git = GitRepository(rootURL: tempDir)
+        let applier = ProposalApplier(store: store, git: git)
+        let (slug, _, paths) = try store.createProject(name: "Subsections QA")
+        try git.commit(paths: paths, actor: "user", reason: "Init")
+
+        let ref0 = try store.readSection(project: slug, section: "references")
+        _ = try store.updateSection(
+            project: slug,
+            section: "references",
+            baseVersion: ref0.baseVersion,
+            newContent: """
+            # References
+
+            ## Datto EDR MCP
+            Handles quarantine restoration and AV exclusions.
+
+            ## Hatz M365 MCP Bridge
+            Read-only Microsoft 365 tenant inspection.
+            ```python
+            # Not a heading inside code fence
+            TOKEN_MARKER = 1
+            ```
+
+            ### Hatz Authentication
+            Uses `HATZ_M365_READ_ONLY=true` and `HATZ_MODEL`.
+            """
+        )
+
+        let ref1 = try store.readSection(project: slug, section: "references")
+
+        // 1. Subtree extraction includes nested `### Hatz Authentication` under `## Hatz M365 MCP Bridge` and excludes `## Datto EDR MCP`
+        let (matched, subtree) = try SectionOperations.extractHeadingSubtree(
+            from: ref1.content,
+            heading: "Hatz M365 MCP Bridge",
+            sectionSlug: "references"
+        )
+        try expect(matched.rawLine == "## Hatz M365 MCP Bridge")
+        try expect(subtree.contains("### Hatz Authentication") && !subtree.contains("Datto EDR MCP"))
+
+        // 2. TOC outline ignores `# Not a heading inside code fence`
+        let toc = SectionOperations.buildTableOfContents(from: ref1.content, estimator: store.estimator)
+        try expect(toc.contains("## Datto EDR MCP") && toc.contains("### Hatz Authentication"))
+        try expect(!toc.contains("Not a heading inside code fence"))
+
+        // 3. Search returns enclosing heading in BOTH fallback and FTS5 modes
+        let fallbackHits = try store.search(query: "HATZ_M365_READ_ONLY", project: slug)
+        try expect(fallbackHits.count == 1 && fallbackHits[0].heading == "### Hatz Authentication", "got: \(fallbackHits)")
+
+        try SQLiteSearchIndex(dbURL: store.indexSQLiteURL).rebuild(from: store)
+        let ftsHits = try store.search(query: "HATZ_M365_READ_ONLY", project: slug)
+        try expect(ftsHits.count == 1 && ftsHits[0].heading == "### Hatz Authentication", "got FTS: \(ftsHits)")
+        let ftsParentHits = try store.search(query: "quarantine restoration", project: slug)
+        try expect(ftsParentHits.count == 1 && ftsParentHits[0].heading == "## Datto EDR MCP", "got FTS: \(ftsParentHits)")
+
+        // 4. set_preset with `references#Hatz M365 MCP Bridge` and context pack retrieval
+        let presetRes = applier.apply(ProposalRequest(
+            id: "p_pre0001", project: slug, agent: "agent", reason: "Create m365-ops preset",
+            ops: [.setPreset(
+                name: "m365-ops",
+                budgetTokens: 2500,
+                include: ["overview", "references#Hatz M365 MCP Bridge"],
+                whenToUse: "Inspecting M365 tenants via Hatz"
+            )]
+        ))
+        try expect(presetRes.status == .applied)
+
+        let m365Pack = try store.buildContextPack(project: slug, preset: "m365-ops")
+        try expect(m365Pack.markdown.contains("HATZ_M365_READ_ONLY"))
+        try expect(!m365Pack.markdown.contains("quarantine restoration"))
+        let refEntry = m365Pack.manifest.first { $0.slug == "references" }!
+        try expect(refEntry.status == .included && refEntry.includedTokens < refEntry.totalTokens)
+        try expect(refEntry.note?.contains("## Hatz M365 MCP Bridge") == true)
+
+        // 5. Delete preset via set_preset(delete: true)
+        let delPreset = applier.apply(ProposalRequest(
+            id: "p_pre0002", project: slug, agent: "agent", reason: "Remove preset",
+            ops: [.setPreset(name: "m365-ops", budgetTokens: nil, include: nil, whenToUse: nil, delete: true)]
+        ))
+        try expect(delPreset.status == .applied)
+        try expect(try store.loadProjectConfig(slug: slug).contextPresets["m365-ops"] == nil)
+
+        // 6. Remote GitHub URL in project.yaml `repo:` matches local checkout `.git/config`
+        let remoteCheckout = tempDir.appendingPathComponent("checkouts/binder-clone/Sources", isDirectory: true)
+        let remoteGitDir = tempDir.appendingPathComponent("checkouts/binder-clone/.git", isDirectory: true)
+        try FileManager.default.createDirectory(at: remoteCheckout, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteGitDir, withIntermediateDirectories: true)
+        try """
+        [remote "origin"]
+            url = git@github.com:JGreenInfoTech/Binder.git
+        """.write(to: remoteGitDir.appendingPathComponent("config"), atomically: true, encoding: .utf8)
+        _ = try store.createProject(name: "Remote Linked", repo: "https://github.com/JGreenInfoTech/Binder")
+        try expect(try store.detectProject(forWorkingDirectory: remoteCheckout) == "remote-linked")
+    }
+
+    static func testSecretScannerGuardrailAndRedactionExemption() throws {
+        // Build test tokens dynamically so repo secret scanners never flag test source files.
+        let fakeGH = "ghp_" + String(repeating: "A9b8C7", count: 6)
+        let fakeAnth = "sk-ant-api03-" + "K9m2P4q7R8s1T3v5W6x0Y2z4"
+        let fakeBitLocker = "482910-739104-618293-504817-927364-184629-375920-846102"
+        let pemHeader = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        let sha256Hex = "5347ad556fbc6bb1faf408b466b6bd10180b9299923325794e9e5afb0118408f"
+        let uuid = "9e5f790c-09f0-4453-8e0d-ec92ef5d806c"
+
+        // 1. High-confidence detections & masked previews (never containing full raw secret)
+        for (sample, expectedKind) in [
+            ("Token: \(fakeGH)", "GitHub personal access token"),
+            ("Key=\(fakeAnth)", "Anthropic API key"),
+            ("Recovery: \(fakeBitLocker)", "BitLocker recovery key"),
+            (pemHeader, "Private key block")
+        ] {
+            let findings = SecretScanner.scanText(sample)
+            try expect(findings.count == 1 && findings[0].kind == expectedKind, "Expected \(expectedKind) for \(sample), got \(findings)")
+            if expectedKind != "Private key block" {
+                try expect(!findings[0].maskedPreview.contains(fakeGH) && !findings[0].maskedPreview.contains(fakeAnth) && !findings[0].maskedPreview.contains(fakeBitLocker))
+            }
+        }
+
+        // 2. Clean operational artifacts (SHA-256 hashes, UUIDs, <REDACTED> placeholders) must produce zero false positives
+        let cleanMSPNotes = """
+        - File SHA-256: `\(sha256Hex)`
+        - Universal exclusion UUID: `\(uuid)`
+        - API_KEY: `<REDACTED>`
+        - Authorization: Bearer YOUR_EXAMPLE_TOKEN_HERE_123456
+        """
+        try expect(SecretScanner.scanText(cleanMSPNotes).isEmpty, "Unexpected false positive on clean MSP notes: \(SecretScanner.scanText(cleanMSPNotes))")
+
+        // 3. Redacting an existing leaked secret via `edits` (`find` has secret, `replace` is `<REDACTED>`) produces zero findings
+        let redactReq = ProposalRequest(
+            id: "p_sec_clean",
+            project: "demo",
+            agent: "agent",
+            reason: "Redact leaked PAT",
+            ops: [.updateSection(
+                section: "references",
+                baseVersion: "12345678",
+                edits: [SectionEdit(find: fakeGH, replace: "<REDACTED>")]
+            )]
+        )
+        try expect(SecretScanner.scanRequest(redactReq).isEmpty)
+
+        // 4. PolicyEvaluator escalates any secret-bearing request (even `add_clip` with default `.apply`) to `.alwaysAsk`
+        let leakClipReq = ProposalRequest(
+            id: "p_sec_leak",
+            project: "demo",
+            agent: "agent",
+            reason: "Capture output",
+            ops: [.addClip(text: "Found key \(fakeAnth)", source: nil, note: nil)]
+        )
+        try expect(!SecretScanner.scanRequest(leakClipReq).isEmpty)
+        try expect(PolicyEvaluator.effectivePolicy(for: leakClipReq, policies: ProjectPolicies()) == .alwaysAsk)
     }
 }
