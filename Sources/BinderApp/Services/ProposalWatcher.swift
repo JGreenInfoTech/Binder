@@ -19,9 +19,16 @@ private actor ProposalApplyCoordinator {
         request: ProposalRequest,
         overrideOps: [ProposalOperation]? = nil,
         reviewerNote: String? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        enforceDueGate: Bool = true
     ) -> ProposalResult {
-        let result = applier.apply(request, overrideOps: overrideOps, reviewerNote: reviewerNote, now: now)
+        let result = applier.apply(
+            request,
+            overrideOps: overrideOps,
+            reviewerNote: reviewerNote,
+            now: now,
+            enforceDueGate: enforceDueGate
+        )
         try? queue.writeResult(result)
         return result
     }
@@ -186,7 +193,8 @@ final class ProposalWatcher {
                 queue: queueRef,
                 request: item.request,
                 overrideOps: overrideOps,
-                reviewerNote: finalNote
+                reviewerNote: finalNote,
+                enforceDueGate: false
             )
             await MainActor.run {
                 guard let self else { return }
@@ -312,7 +320,8 @@ final class ProposalWatcher {
             onError?(preview.staleReason ?? "Proposal is now stale.")
             return
         }
-        let policy = PolicyEvaluator.effectivePolicy(for: record.request, policies: config.policies)
+        let basePolicy = PolicyEvaluator.effectivePolicy(for: record.request, policies: config.policies)
+        let policy: PolicyLevel = preview.blockingDueItems.isEmpty ? basePolicy : .alwaysAsk
         pendingItems.insert(PendingProposalItem(request: record.request, policy: policy, preview: preview), at: 0)
         queuedIDs.insert(record.id)
         refreshAllRecordsAsync()
@@ -372,7 +381,25 @@ final class ProposalWatcher {
             return false
         }
 
-        let decision = policyEngine.evaluate(request: req, policies: config.policies, now: now)
+        if !preview.blockingDueItems.isEmpty && !req.allowOverdueWrite {
+            let blocking = preview.blockingDueItems
+            let versions = Dictionary(
+                blocking.map { ($0.sectionSlug, $0.baseVersion) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            try? queue.writeResult(ProposalResult(
+                id: req.id,
+                status: .dueItemsBlocking,
+                decidedAt: now,
+                error: "Project '\(req.project)' has \(blocking.count) due/overdue deadline(s) blocking unrelated section writes. Resolve the due item(s) first or ask the user before setting allow_overdue_write: true.",
+                sectionVersions: versions,
+                blockingDueItems: blocking
+            ))
+            return false
+        }
+
+        let rawDecision = policyEngine.evaluate(request: req, policies: config.policies, now: now)
+        let decision: PolicyDecision = preview.blockingDueItems.isEmpty ? rawDecision : .requireReview(.alwaysAsk)
         switch decision {
         case .autoApply:
             processingIDs.insert(req.id)

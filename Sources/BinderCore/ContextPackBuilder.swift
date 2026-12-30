@@ -18,25 +18,118 @@ public enum ContextPackSkipReason: String, Codable, Sendable, Equatable {
     }
 }
 
+public enum DueCueKind: String, Codable, Sendable, Equatable {
+    case due
+    case review
+}
+
 public struct DueReminderItem: Codable, Sendable, Equatable {
     public var sectionSlug: String
+    public var sectionTitle: String
+    public var baseVersion: String
+    public var kind: DueCueKind
     public var dueDate: String
     public var isOverdue: Bool
     public var isDueToday: Bool
+    public var lineNumber: Int
+    public var line: String
     public var summary: String
+
+    public var isAtOrPastDue: Bool {
+        isOverdue || isDueToday
+    }
+
+    /// Hard `due:` cues at or past their due date (`today >= due_date`) lock unrelated section writes.
+    /// `review:` check-ins surface loudly across tools and UI without locking writes.
+    public var isBlocking: Bool {
+        kind == .due && isAtOrPastDue
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case section
+        case legacySectionSlug = "sectionSlug"
+        case sectionTitle = "section_title"
+        case baseVersion = "base_version"
+        case kind
+        case dueDate = "due_date"
+        case legacyDueDate = "dueDate"
+        case isOverdue = "is_overdue"
+        case legacyIsOverdue = "isOverdue"
+        case isDueToday = "is_due_today"
+        case legacyIsDueToday = "isDueToday"
+        case isBlocking = "is_blocking"
+        case lineNumber = "line_number"
+        case line
+        case summary
+    }
 
     public init(
         sectionSlug: String,
+        sectionTitle: String = "",
+        baseVersion: String = "",
+        kind: DueCueKind = .due,
         dueDate: String,
         isOverdue: Bool,
         isDueToday: Bool,
+        lineNumber: Int = 1,
+        line: String = "",
         summary: String
     ) {
         self.sectionSlug = sectionSlug
+        self.sectionTitle = sectionTitle.isEmpty ? sectionSlug : sectionTitle
+        self.baseVersion = baseVersion
+        self.kind = kind
         self.dueDate = dueDate
         self.isOverdue = isOverdue
         self.isDueToday = isDueToday
+        self.lineNumber = max(1, lineNumber)
+        self.line = line.isEmpty ? summary : line
         self.summary = summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let slug = try c.decodeIfPresent(String.self, forKey: .section)
+            ?? c.decode(String.self, forKey: .legacySectionSlug)
+        let title = try c.decodeIfPresent(String.self, forKey: .sectionTitle) ?? slug
+        let baseVer = try c.decodeIfPresent(String.self, forKey: .baseVersion) ?? ""
+        let kind = try c.decodeIfPresent(DueCueKind.self, forKey: .kind) ?? .due
+        let due = try c.decodeIfPresent(String.self, forKey: .dueDate)
+            ?? c.decode(String.self, forKey: .legacyDueDate)
+        let overdue = try c.decodeIfPresent(Bool.self, forKey: .isOverdue)
+            ?? c.decode(Bool.self, forKey: .legacyIsOverdue)
+        let today = try c.decodeIfPresent(Bool.self, forKey: .isDueToday)
+            ?? c.decode(Bool.self, forKey: .legacyIsDueToday)
+        let lineNum = try c.decodeIfPresent(Int.self, forKey: .lineNumber) ?? 1
+        let summary = try c.decode(String.self, forKey: .summary)
+        let line = try c.decodeIfPresent(String.self, forKey: .line) ?? summary
+        self.init(
+            sectionSlug: slug,
+            sectionTitle: title,
+            baseVersion: baseVer,
+            kind: kind,
+            dueDate: due,
+            isOverdue: overdue,
+            isDueToday: today,
+            lineNumber: lineNum,
+            line: line,
+            summary: summary
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sectionSlug, forKey: .section)
+        try c.encode(sectionTitle, forKey: .sectionTitle)
+        try c.encode(baseVersion, forKey: .baseVersion)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(dueDate, forKey: .dueDate)
+        try c.encode(isOverdue, forKey: .isOverdue)
+        try c.encode(isDueToday, forKey: .isDueToday)
+        try c.encode(isBlocking, forKey: .isBlocking)
+        try c.encode(lineNumber, forKey: .lineNumber)
+        try c.encode(line, forKey: .line)
+        try c.encode(summary, forKey: .summary)
     }
 }
 
@@ -156,6 +249,12 @@ public struct ContextPackBuilder: Sendable {
             let candidateHeader = header + "\n" + banner
             if estimator.estimate(candidateHeader) + reserve <= budget {
                 header = candidateHeader
+            } else {
+                let compactBanner = Self.formatDueBanner(dueItems, compact: true)
+                let compactCandidate = header + "\n" + compactBanner
+                if estimator.estimate(compactCandidate) + reserve <= budget {
+                    header = compactCandidate
+                }
             }
         }
 
@@ -449,8 +548,8 @@ public struct ContextPackBuilder: Sendable {
         let cutoffStr = formatter.string(from: cutoffDate)
 
         let patterns = [
-            #"<!--\s*(?:due|review)\s*:?\s*(\d{4}-\d{2}-\d{2})\s*-->"#,
-            #"[\[\(]\s*(?:due|review)\s*:?\s*(\d{4}-\d{2}-\d{2})\s*[\]\)]"#
+            #"<!--\s*(due|review)\s*:?\s*(\d{4}-\d{2}-\d{2})\s*-->"#,
+            #"[\[\(]\s*(due|review)\s*:?\s*(\d{4}-\d{2}-\d{2})\s*[\]\)]"#
         ]
         let regexes = patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
@@ -473,32 +572,62 @@ public struct ContextPackBuilder: Sendable {
                 let nsScan = scannable as NSString
                 let fullRange = NSRange(location: 0, length: nsScan.length)
 
-                var validDates: [String] = []
+                var validCues: [(kind: DueCueKind, date: String)] = []
                 for rx in regexes {
-                    for m in rx.matches(in: scannable, options: [], range: fullRange) where m.numberOfRanges > 1 {
-                        let dateCandidate = nsScan.substring(with: m.range(at: 1))
-                        if formatter.date(from: dateCandidate) != nil {
-                            validDates.append(dateCandidate)
+                    for m in rx.matches(in: scannable, options: [], range: fullRange) where m.numberOfRanges > 2 {
+                        let rawKind = nsScan.substring(with: m.range(at: 1)).lowercased()
+                        let dateCandidate = nsScan.substring(with: m.range(at: 2))
+                        if formatter.date(from: dateCandidate) != nil, dateCandidate <= cutoffStr {
+                            let kind: DueCueKind = (rawKind == "review") ? .review : .due
+                            validCues.append((kind, dateCandidate))
                         }
                     }
                 }
 
-                guard let dueDate = validDates.min(), dueDate <= cutoffStr else { continue }
+                guard !validCues.isEmpty else { continue }
 
+                // Never let an earlier `review:` cue mask an active blocking `due:` cue (`date <= todayStr`) on the same line.
+                let chosenCue: (kind: DueCueKind, date: String)
+                if let earliestBlockingDue = validCues
+                    .filter({ $0.kind == .due && $0.date <= todayStr })
+                    .min(by: { $0.date < $1.date }) {
+                    chosenCue = earliestBlockingDue
+                } else {
+                    chosenCue = validCues.min { lhs, rhs in
+                        if lhs.date != rhs.date { return lhs.date < rhs.date }
+                        return lhs.kind == .due && rhs.kind == .review
+                    }!
+                }
+                let dueDate = chosenCue.date
+                let cueKind = chosenCue.kind
+
+                var exactLine = rawLine
                 var summary = cleanDueLineSummary(rawLine, regexes: regexes)
                 if summary.isEmpty {
                     // Fall back to adjacent non-empty, uncompleted prose/heading line if the comment stood on its own line.
-                    if lineIdx + 1 < lines.count {
-                        let nextTrimmed = lines[lineIdx + 1].trimmingCharacters(in: .whitespaces)
+                    let nextTrimmed = (lineIdx + 1 < lines.count)
+                        ? lines[lineIdx + 1].trimmingCharacters(in: .whitespaces)
+                        : ""
+                    let prevTrimmed = (lineIdx > 0)
+                        ? lines[lineIdx - 1].trimmingCharacters(in: .whitespaces)
+                        : ""
+
+                    if !nextTrimmed.isEmpty {
                         if isCompletedOrStruckLine(nextTrimmed, cueRegexes: regexes) {
                             continue
                         }
                         summary = cleanDueLineSummary(lines[lineIdx + 1], regexes: regexes)
+                        if !summary.isEmpty {
+                            exactLine = rawLine + "\n" + lines[lineIdx + 1]
+                        }
                     }
-                    if summary.isEmpty, lineIdx > 0 {
-                        let prevTrimmed = lines[lineIdx - 1].trimmingCharacters(in: .whitespaces)
-                        if !isCompletedOrStruckLine(prevTrimmed, cueRegexes: regexes) {
-                            summary = cleanDueLineSummary(lines[lineIdx - 1], regexes: regexes)
+                    if summary.isEmpty, !prevTrimmed.isEmpty {
+                        if isCompletedOrStruckLine(prevTrimmed, cueRegexes: regexes) {
+                            continue
+                        }
+                        summary = cleanDueLineSummary(lines[lineIdx - 1], regexes: regexes)
+                        if !summary.isEmpty {
+                            exactLine = lines[lineIdx - 1] + "\n" + rawLine
                         }
                     }
                     if summary.isEmpty {
@@ -511,9 +640,14 @@ public struct ContextPackBuilder: Sendable {
 
                 let item = DueReminderItem(
                     sectionSlug: def.slug,
+                    sectionTitle: section.title,
+                    baseVersion: section.baseVersion,
+                    kind: cueKind,
                     dueDate: dueDate,
                     isOverdue: dueDate < todayStr,
                     isDueToday: dueDate == todayStr,
+                    lineNumber: lineIdx + 1,
+                    line: exactLine,
                     summary: summary
                 )
                 collected.append((nextOrder, item))
@@ -526,25 +660,85 @@ public struct ContextPackBuilder: Sendable {
                 if lhs.item.dueDate != rhs.item.dueDate {
                     return lhs.item.dueDate < rhs.item.dueDate
                 }
+                if lhs.item.kind != rhs.item.kind {
+                    return lhs.item.kind == .due
+                }
                 return lhs.order < rhs.order
             }
             .map(\.item)
     }
 
-    private static func formatDueBanner(_ items: [DueReminderItem]) -> String {
+    public static func formatDueBanner(_ items: [DueReminderItem], compact: Bool = false) -> String {
         var out = "> **Due / Review Items (\(items.count)):**\n"
+        let blockingCount = items.filter(\.isBlocking).count
+        if !compact && blockingCount > 0 {
+            out += "> **ACTION REQUIRED — \(blockingCount) DUE/OVERDUE DEADLINE(S) BLOCKING UNRELATED SECTION WRITES:** Surface these immediately to the user. Unrelated section writes (`update_section`, `file_clip`, `create_section`) are rejected with `due_items_blocking` until blocking `due:` items are resolved (`[x]`, `~~…~~`, removed, or rescheduled) via `propose_changes` (or explicitly approved via `allow_overdue_write: true`).\n"
+        }
         for item in items {
-            let statusLabel: String
-            if item.isOverdue {
-                statusLabel = "overdue \(item.dueDate)"
-            } else if item.isDueToday {
-                statusLabel = "due today \(item.dueDate)"
+            let statusLabel = formatDueStatusLabel(for: item)
+            if compact {
+                out += "> - `\(item.sectionSlug)` (\(statusLabel)): \(item.summary)\n"
             } else {
-                statusLabel = "due \(item.dueDate)"
+                let verLabel = item.baseVersion.isEmpty ? "" : ", base_version: `\(item.baseVersion)`"
+                let renderedLine = sanitizeBannerLine(item.line, maxLength: 500)
+                out += "> - `\(item.sectionSlug)` (L\(item.lineNumber)\(verLabel); \(statusLabel)): \(renderedLine)\n"
             }
-            out += "> - `\(item.sectionSlug)` (\(statusLabel)): \(item.summary)\n"
         }
         return out
+    }
+
+    /// Formats a standalone high-visibility alert block attached to MCP project read/write tool responses
+    /// whenever a project has items at or past their due date (`today >= due_date`).
+    public static func formatDueAlertBanner(
+        projectSlug: String,
+        projectName: String? = nil,
+        items: [DueReminderItem]
+    ) -> String {
+        guard !items.isEmpty else { return "" }
+        let label = projectName.map { "\($0) (`\(projectSlug)`)" } ?? "`\(projectSlug)`"
+        let blockingCount = items.filter(\.isBlocking).count
+        var out = "⚠️ DUE / OVERDUE ALERT FOR \(label) (\(items.count) item(s) at or past due date"
+        if blockingCount > 0 {
+            out += "; \(blockingCount) BLOCKING unrelated section writes"
+        }
+        out += "):\n"
+        if blockingCount > 0 {
+            out += "Surface these deadlines immediately to the user. Blocking `due:` items lock unrelated `update_section`, `file_clip`, and `create_section` proposals (`status: \"due_items_blocking\"`) until resolved (`[x]`, `~~…~~`, removed, or rescheduled) or explicitly overridden after user confirmation (`allow_overdue_write: true`).\n"
+        } else {
+            out += "Surface these due/overdue `review:` check-ins immediately to the user (`review:` reminders do not lock section writes).\n"
+        }
+        for item in items {
+            let statusLabel = formatDueStatusLabel(for: item).uppercased()
+            let verLabel = item.baseVersion.isEmpty ? "" : " · base_version: \(item.baseVersion)"
+            let renderedLine = sanitizeBannerLine(item.line, maxLength: 600)
+            out += "- [\(statusLabel)] section: \(item.sectionSlug) (L\(item.lineNumber)\(verLabel))\n  line: \(renderedLine)\n"
+        }
+        return out.trimmingCharacters(in: .newlines)
+    }
+
+    private static func formatDueStatusLabel(for item: DueReminderItem) -> String {
+        switch item.kind {
+        case .due:
+            if item.isOverdue { return "BLOCKING DUE — overdue \(item.dueDate)" }
+            if item.isDueToday { return "BLOCKING DUE — due today \(item.dueDate)" }
+            return "due \(item.dueDate)"
+        case .review:
+            if item.isOverdue { return "review overdue \(item.dueDate)" }
+            if item.isDueToday { return "review due today \(item.dueDate)" }
+            return "review \(item.dueDate)"
+        }
+    }
+
+    private static func sanitizeBannerLine(_ raw: String, maxLength: Int) -> String {
+        var single = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "<untrusted-clip-", with: "<untrusted_clip_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if single.count > maxLength {
+            single = String(single.prefix(maxLength - 1)).trimmingCharacters(in: .whitespaces) + "…"
+        }
+        return single
     }
 
     private static func stripLeadingListAndQuotePrefixes(_ input: String) -> String {
@@ -569,22 +763,46 @@ public struct ContextPackBuilder: Sendable {
         return body
     }
 
+    private static func stripLeadingCompletionPrefixes(_ input: String) -> String {
+        var body = stripLeadingListAndQuotePrefixes(input)
+        // Also strip ATX heading markers (`# `, `## `, ..., `###### `) so `## [x] Heading` or `### ~~Done~~` works.
+        if body.hasPrefix("#") {
+            let hashes = body.prefix(while: { $0 == "#" })
+            if hashes.count <= 6 {
+                let rest = body.dropFirst(hashes.count)
+                if rest.hasPrefix(" ") {
+                    body = stripLeadingListAndQuotePrefixes(String(rest))
+                }
+            }
+        }
+        return body
+    }
+
+    private static func isEntirelyStruckText(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 4, trimmed.contains("~~") else { return false }
+        let remaining = blankOutStrikethroughSpans(in: trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+        return remaining.isEmpty
+    }
+
     private static func isCompletedOrStruckLine(_ trimmed: String, cueRegexes: [NSRegularExpression]) -> Bool {
-        let body = stripLeadingListAndQuotePrefixes(trimmed)
-        if body.lowercased().hasPrefix("[x]") {
+        let body = stripLeadingCompletionPrefixes(trimmed)
+        let unbolded = body.trimmingCharacters(in: CharacterSet(charactersIn: "*_ "))
+        if body.lowercased().hasPrefix("[x]") || unbolded.lowercased().hasPrefix("[x]") {
             return true
         }
-        if body.hasPrefix("~~") && body.hasSuffix("~~") && body.count > 4 {
+        if isEntirelyStruckText(body) {
             return true
         }
-        // Also recognize lines whose prose is struck out before a trailing `<!-- due: ... -->` comment or tag.
+        // Also recognize lines whose prose is struck out before a trailing `<!-- due: ... -->` comment or tag,
+        // without falsely treating `~~Old note~~ Still active task ~~old 2~~` as completed.
         var withoutCues = body
         for rx in cueRegexes {
             let range = NSRange(location: 0, length: (withoutCues as NSString).length)
             withoutCues = rx.stringByReplacingMatches(in: withoutCues, options: [], range: range, withTemplate: "")
         }
-        let cleanWithoutCues = stripLeadingListAndQuotePrefixes(withoutCues)
-        if cleanWithoutCues.hasPrefix("~~") && cleanWithoutCues.hasSuffix("~~") && cleanWithoutCues.count > 4 {
+        let cleanWithoutCues = stripLeadingCompletionPrefixes(withoutCues)
+        if isEntirelyStruckText(cleanWithoutCues) {
             return true
         }
         return false
@@ -792,5 +1010,110 @@ public struct ContextPackBuilder: Sendable {
 
         guard !kept.isEmpty else { return nil }
         return header + kept.joined(separator: "\n\n") + footer
+    }
+}
+
+public struct DueNotificationAlert: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let deduplicationKey: String
+    public let projectSlug: String
+    public let projectName: String
+    public let sectionSlug: String
+    public let sectionTitle: String
+    public let item: DueReminderItem
+    public let title: String
+    public let subtitle: String
+    public let body: String
+
+    public init(
+        id: String,
+        deduplicationKey: String,
+        projectSlug: String,
+        projectName: String,
+        sectionSlug: String,
+        sectionTitle: String,
+        item: DueReminderItem,
+        title: String,
+        subtitle: String,
+        body: String
+    ) {
+        self.id = id
+        self.deduplicationKey = deduplicationKey
+        self.projectSlug = projectSlug
+        self.projectName = projectName
+        self.sectionSlug = sectionSlug
+        self.sectionTitle = sectionTitle
+        self.item = item
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+    }
+}
+
+/// Pure, testable planner for native macOS due/overdue notifications with daily deduplication and Quiet Mode suppression.
+public enum DueNotificationPlanner {
+    public static func plan(
+        projects: [ProjectSummary],
+        quietMode: Bool,
+        previouslyNotifiedKeys: Set<String>,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> (alerts: [DueNotificationAlert], updatedNotifiedKeys: Set<String>) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        let todayPrefix = formatter.string(from: referenceDate) + "::"
+        // Retain only today's keys so unresolved overdue deadlines re-alert once each new calendar day.
+        var activeKeys = Set(previouslyNotifiedKeys.filter { $0.hasPrefix(todayPrefix) })
+
+        if quietMode {
+            return ([], activeKeys)
+        }
+
+        var alerts: [DueNotificationAlert] = []
+        for project in projects {
+            for item in project.atOrPastDueItems {
+                let key = "\(todayPrefix)\(project.slug)::\(item.sectionSlug)::\(item.kind.rawValue)::\(item.dueDate)::\(item.summary)"
+                guard activeKeys.insert(key).inserted else { continue }
+
+                let title: String
+                switch (item.kind, item.isOverdue) {
+                case (.due, true):
+                    title = "Overdue Deadline — \(project.name)"
+                case (.due, false):
+                    title = "Due Today — \(project.name)"
+                case (.review, true):
+                    title = "Overdue Review — \(project.name)"
+                case (.review, false):
+                    title = "Review Due Today — \(project.name)"
+                }
+
+                let lockSuffix = item.isBlocking ? " · Locks unrelated section writes" : ""
+                let subtitle = "\(item.sectionTitle) (\(item.dueDate))\(lockSuffix)"
+                let cleanBody = item.line
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                alerts.append(DueNotificationAlert(
+                    id: "binder-due-\(BinderUtilities.versionHash(for: key))",
+                    deduplicationKey: key,
+                    projectSlug: project.slug,
+                    projectName: project.name,
+                    sectionSlug: item.sectionSlug,
+                    sectionTitle: item.sectionTitle,
+                    item: item,
+                    title: title,
+                    subtitle: subtitle,
+                    body: cleanBody.isEmpty ? item.summary : cleanBody
+                ))
+            }
+        }
+        return (alerts, activeKeys)
     }
 }

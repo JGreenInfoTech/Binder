@@ -40,9 +40,18 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
             onOpenMainWindow: { [weak self] in self?.showMainWindow() },
             onOpenReviewPanel: { [weak self] in self?.reviewPanelController.show() },
             onOpenSettings: { [weak self] in self?.showSettingsWindow() },
-            onFileDropped: { [weak self] url in self?.capturePanelController.show(droppedFileURL: url) }
+            onFileDropped: { [weak self] url in self?.capturePanelController.show(droppedFileURL: url) },
+            onJumpToSection: { [weak self] project, section in
+                self?.openProjectSection(project: project, section: section)
+            }
         )
 
+        appState.onDueStatusChanged = { [weak self] in
+            self?.menuBarController?.refreshStatus()
+        }
+        appState.dueNotificationManager.onSelectDueSection = { [weak self] project, section in
+            self?.openProjectSection(project: project, section: section)
+        }
         appState.proposalWatcher.onPendingCountChanged = { [weak self] count in
             self?.menuBarController.updateBadge(pendingCount: count)
         }
@@ -116,6 +125,11 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
             let captured = await SelectionReader.captureCurrentSelection()
             capturePanelController.show(captured: captured)
         }
+    }
+
+    private func openProjectSection(project: String, section: String) {
+        showMainWindow()
+        appState.requestJumpToSection(project: project, section: section)
     }
 
     private func showMainWindow() {

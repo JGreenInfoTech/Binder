@@ -1,4 +1,5 @@
 import AppKit
+import BinderCore
 import Foundation
 
 /// Invisible drop overlay mounted on the NSStatusItem button so users can drag
@@ -42,9 +43,12 @@ final class MenuBarController: NSObject {
     private let onOpenReviewPanel: () -> Void
     private let onOpenSettings: () -> Void
     private let onFileDropped: (URL) -> Void
+    private let onJumpToSection: (String, String) -> Void
 
     private var quietModeMenuItem: NSMenuItem?
     private var reviewMenuItem: NSMenuItem?
+    private var dueMenuItem: NSMenuItem?
+    private var lastPendingCount: Int = 0
 
     init(
         appState: BinderAppState,
@@ -52,7 +56,8 @@ final class MenuBarController: NSObject {
         onOpenMainWindow: @escaping () -> Void,
         onOpenReviewPanel: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
-        onFileDropped: @escaping (URL) -> Void
+        onFileDropped: @escaping (URL) -> Void,
+        onJumpToSection: @escaping (String, String) -> Void
     ) {
         self.appState = appState
         self.onCapture = onCapture
@@ -60,18 +65,102 @@ final class MenuBarController: NSObject {
         self.onOpenReviewPanel = onOpenReviewPanel
         self.onOpenSettings = onOpenSettings
         self.onFileDropped = onFileDropped
+        self.onJumpToSection = onJumpToSection
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         configureStatusItem()
+        refreshStatus()
     }
 
     func updateBadge(pendingCount: Int) {
+        self.lastPendingCount = pendingCount
+        refreshStatus()
+    }
+
+    func refreshStatus() {
+        let dueAlerts = appState.allAtOrPastDueItems
+        let dueCount = dueAlerts.count
+        let blockingCount = dueAlerts.filter { $0.item.isBlocking }.count
+
         if let button = statusItem.button {
-            button.title = pendingCount > 0 ? " \(pendingCount)" : ""
+            if dueCount > 0 {
+                let tint: NSColor = blockingCount > 0 ? .systemRed : .systemOrange
+                if let base = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Binder — Due items require attention"),
+                   let colored = base.withSymbolConfiguration(.init(paletteColors: [tint])) {
+                    colored.isTemplate = false
+                    button.image = colored
+                } else {
+                    button.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Binder — Due items require attention")
+                    button.image?.isTemplate = true
+                }
+                if lastPendingCount > 0 {
+                    button.title = " \(dueCount) due · \(lastPendingCount)"
+                } else {
+                    button.title = " \(dueCount) due"
+                }
+                button.toolTip = blockingCount > 0
+                    ? "Binder: \(dueCount) due/overdue item(s) (\(blockingCount) locking unrelated agent section writes)"
+                    : "Binder: \(dueCount) due/overdue review item(s)"
+            } else {
+                let tray = NSImage(systemSymbolName: "tray.full", accessibilityDescription: "Binder")
+                tray?.isTemplate = true
+                button.image = tray
+                button.title = lastPendingCount > 0 ? " \(lastPendingCount)" : ""
+                button.toolTip = "Binder"
+            }
         }
+
         if let reviewItem = reviewMenuItem {
-            reviewItem.isHidden = pendingCount == 0
-            reviewItem.title = "Review Pending Proposals (\(pendingCount))"
+            reviewItem.isHidden = lastPendingCount == 0
+            reviewItem.title = "Review Pending Proposals (\(lastPendingCount))"
+        }
+
+        if let dueItem = dueMenuItem {
+            if dueCount == 0 {
+                dueItem.isHidden = true
+                dueItem.submenu = nil
+            } else {
+                dueItem.isHidden = false
+                let headerLabel = blockingCount > 0
+                    ? "⚠️ Due / Overdue Deadlines (\(dueCount) · \(blockingCount) locking writes)"
+                    : "⚠️ Due / Overdue Reviews (\(dueCount))"
+                dueItem.title = headerLabel
+                if let first = dueAlerts.first {
+                    dueItem.representedObject = [first.project.slug, first.item.sectionSlug]
+                }
+
+                let sub = NSMenu()
+                for entry in dueAlerts.prefix(12) {
+                    let badge: String
+                    if entry.item.isBlocking {
+                        badge = entry.item.isOverdue ? "OVERDUE \(entry.item.dueDate)" : "DUE TODAY \(entry.item.dueDate)"
+                    } else {
+                        badge = entry.item.isOverdue ? "REVIEW OVERDUE \(entry.item.dueDate)" : "REVIEW TODAY \(entry.item.dueDate)"
+                    }
+                    let shortSummary = entry.item.summary.count > 64
+                        ? String(entry.item.summary.prefix(63)) + "…"
+                        : entry.item.summary
+                    let child = NSMenuItem(
+                        title: "[\(badge)] \(entry.project.name) › \(entry.item.sectionTitle): \(shortSummary)",
+                        action: #selector(handleSelectDueItem(_:)),
+                        keyEquivalent: ""
+                    )
+                    child.target = self
+                    child.representedObject = [entry.project.slug, entry.item.sectionSlug]
+                    sub.addItem(child)
+                }
+                if dueAlerts.count > 12 {
+                    let more = NSMenuItem(
+                        title: "Open Binder for +\(dueAlerts.count - 12) more…",
+                        action: #selector(handleOpenMain),
+                        keyEquivalent: ""
+                    )
+                    more.target = self
+                    sub.addItem(.separator())
+                    sub.addItem(more)
+                }
+                dueItem.submenu = sub
+            }
         }
     }
 
@@ -89,6 +178,13 @@ final class MenuBarController: NSObject {
         }
 
         let menu = NSMenu()
+
+        let dueItem = NSMenuItem(title: "Due / Overdue Deadlines", action: #selector(handleSelectDueItem(_:)), keyEquivalent: "")
+        dueItem.target = self
+        dueItem.isHidden = true
+        self.dueMenuItem = dueItem
+        menu.addItem(dueItem)
+
         let captureItem = NSMenuItem(title: "Capture Selection", action: #selector(handleCapture), keyEquivalent: "")
         captureItem.target = self
         menu.addItem(captureItem)
@@ -133,6 +229,16 @@ final class MenuBarController: NSObject {
     @objc private func handleOpenReview() { onOpenReviewPanel() }
     @objc private func handleAbout() { AboutBinder.show() }
     @objc private func handleOpenSettings() { onOpenSettings() }
+
+    @objc private func handleSelectDueItem(_ sender: NSMenuItem) {
+        if let pair = sender.representedObject as? [String], pair.count == 2 {
+            onJumpToSection(pair[0], pair[1])
+        } else if let first = appState.allAtOrPastDueItems.first {
+            onJumpToSection(first.project.slug, first.item.sectionSlug)
+        } else {
+            onOpenMainWindow()
+        }
+    }
 
     @objc private func handleToggleQuiet() {
         appState.toggleQuietMode()

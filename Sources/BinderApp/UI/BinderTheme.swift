@@ -35,4 +35,7 @@ enum BinderTheme {
     static let warningBackground: Color = Color.orange.opacity(0.14)
     static let warningBorder: Color = Color.orange.opacity(0.55)
     static let warningText: Color = Color.orange
+    static let dangerBackground: Color = Color.red.opacity(0.16)
+    static let dangerBorder: Color = Color.red.opacity(0.65)
+    static let dangerText: Color = Color.red
 }

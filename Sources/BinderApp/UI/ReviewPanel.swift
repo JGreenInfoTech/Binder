@@ -95,6 +95,9 @@ struct ReviewPanelView: View {
                     if !item.preview.secretFindings.isEmpty {
                         secretWarningBanner(item.preview.secretFindings)
                     }
+                    if !item.preview.blockingDueItems.isEmpty || item.request.allowOverdueWrite {
+                        overdueWriteWarningBanner(item.preview.blockingDueItems)
+                    }
 
                     if isEditing {
                         TextEditor(text: $editedText)
@@ -205,6 +208,40 @@ struct ReviewPanelView: View {
         .padding(BinderTheme.spacingSM)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(BinderTheme.warningBackground, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
+    }
+
+    private func overdueWriteWarningBanner(_ blocking: [DueReminderItem]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: BinderTheme.spacingSM) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .foregroundStyle(BinderTheme.dangerText)
+                Text(blocking.isEmpty
+                    ? "Overdue write override (allow_overdue_write: true) — escalated to Always Ask."
+                    : "Overdue write override (allow_overdue_write: true) — leaves \(blocking.count) due/overdue deadline(s) unresolved:")
+                    .font(BinderTheme.captionFont.weight(.semibold))
+                    .foregroundStyle(BinderTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(Array(blocking.prefix(3).enumerated()), id: \.offset) { _, due in
+                let status = due.isOverdue ? "OVERDUE \(due.dueDate)" : "DUE TODAY \(due.dueDate)"
+                Text("• [\(status)] \(due.sectionSlug):L\(due.lineNumber) — \(due.summary)")
+                    .font(BinderTheme.captionFont)
+                    .foregroundStyle(BinderTheme.textPrimary)
+                    .lineLimit(2)
+            }
+            if blocking.count > 3 {
+                Text("• +\(blocking.count - 3) more blocking due item(s)")
+                    .font(BinderTheme.captionFont)
+                    .foregroundStyle(BinderTheme.textSecondary)
+            }
+        }
+        .padding(BinderTheme.spacingSM)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(BinderTheme.dangerBackground, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
+        .overlay(
+            RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM)
+                .stroke(BinderTheme.dangerBorder, lineWidth: 1)
+        )
     }
 
     private func diffList(_ item: PendingProposalItem) -> some View {

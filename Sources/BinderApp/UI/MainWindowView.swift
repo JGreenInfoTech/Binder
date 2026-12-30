@@ -74,6 +74,7 @@ struct MainWindowView: View {
             if let err = appState.lastError {
                 errorBanner(err)
             }
+            dueDeadlineBanner
             Divider()
             HSplitView {
                 if sidebarVisible {
@@ -266,10 +267,14 @@ struct MainWindowView: View {
         .onAppear {
             appState.refreshAll()
             syncSelectedSection(force: draftFile == nil)
+            consumePendingSectionJumpIfNeeded()
         }
         .onDisappear { flushDraft() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             flushDraft()
+        }
+        .onChange(of: appState.pendingSectionJump) { _, _ in
+            consumePendingSectionJumpIfNeeded()
         }
         .onChange(of: draftChange) { previous, current in
             // Loading a different section must never clear its recovery copy.
@@ -312,6 +317,123 @@ struct MainWindowView: View {
         .padding(.horizontal, BinderTheme.spacingMD)
         .padding(.vertical, 6)
         .background(BinderTheme.warningBackground)
+    }
+
+    @ViewBuilder
+    private var dueDeadlineBanner: some View {
+        let currentSlug = appState.selectedProjectSlug
+        let currentUrgent = appState.selectedProjectDueItems.filter(\.isAtOrPastDue)
+        let otherProjectAlerts = appState.projects.filter { proj in
+            proj.slug != currentSlug && !proj.atOrPastDueItems.isEmpty
+        }
+
+        if !currentUrgent.isEmpty, let projectSlug = currentSlug {
+            let blockingCount = currentUrgent.filter(\.isBlocking).count
+            let isHardLock = blockingCount > 0
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: BinderTheme.spacingSM) {
+                    Image(systemName: isHardLock ? "exclamationmark.octagon.fill" : "bell.badge.fill")
+                        .foregroundStyle(isHardLock ? BinderTheme.dangerText : BinderTheme.warningText)
+                    Text(isHardLock
+                        ? "DEADLINE LOCK ACTIVE — \(blockingCount) due item(s) at or past due date (blocking unrelated agent section writes until resolved)"
+                        : "REVIEW CHECK-IN DUE — \(currentUrgent.count) review item(s) at or past due date")
+                        .font(BinderTheme.captionFont.weight(.bold))
+                        .foregroundStyle(BinderTheme.textPrimary)
+                    Spacer()
+                }
+
+                ForEach(Array(currentUrgent.prefix(4).enumerated()), id: \.offset) { _, item in
+                    let tagLabel: String = {
+                        if item.kind == .due {
+                            return item.isOverdue ? "OVERDUE \(item.dueDate)" : "DUE TODAY \(item.dueDate)"
+                        } else {
+                            return item.isOverdue ? "REVIEW OVERDUE \(item.dueDate)" : "REVIEW TODAY \(item.dueDate)"
+                        }
+                    }()
+                    let singleLine = item.line
+                        .replacingOccurrences(of: "\r\n", with: " ")
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    HStack(spacing: BinderTheme.spacingSM) {
+                        Text(tagLabel)
+                            .font(BinderTheme.badgeFont)
+                            .foregroundStyle(item.isBlocking ? BinderTheme.dangerText : BinderTheme.warningText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (item.isBlocking ? BinderTheme.dangerText : BinderTheme.warningText).opacity(0.16),
+                                in: RoundedRectangle(cornerRadius: 4)
+                            )
+                        Text("\(item.sectionTitle) (L\(item.lineNumber)):")
+                            .font(BinderTheme.captionFont.weight(.semibold))
+                            .foregroundStyle(BinderTheme.textPrimary)
+                        Text(singleLine)
+                            .font(BinderTheme.captionFont)
+                            .foregroundStyle(BinderTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(singleLine)
+                        Spacer(minLength: 8)
+                        Button("Open \(item.sectionTitle)") {
+                            requestNavigation(.searchResult(projectSlug, item.sectionSlug))
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .tint(item.isBlocking ? .red : .orange)
+                    }
+                }
+
+                if currentUrgent.count > 4, let firstOverflow = currentUrgent.dropFirst(4).first {
+                    HStack {
+                        Text("+\(currentUrgent.count - 4) more due/overdue item(s) in this project")
+                            .font(BinderTheme.captionFont)
+                            .foregroundStyle(BinderTheme.textSecondary)
+                        Spacer()
+                        Button("Open \(firstOverflow.sectionTitle)") {
+                            requestNavigation(.searchResult(projectSlug, firstOverflow.sectionSlug))
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+            }
+            .padding(.horizontal, BinderTheme.spacingMD)
+            .padding(.vertical, 8)
+            .background(isHardLock ? BinderTheme.dangerBackground : BinderTheme.warningBackground)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(isHardLock ? BinderTheme.dangerBorder : BinderTheme.warningBorder)
+                    .frame(height: 1)
+            }
+        }
+
+        if !otherProjectAlerts.isEmpty {
+            HStack(spacing: BinderTheme.spacingSM) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(BinderTheme.warningText)
+                Text("Other projects with due/overdue items:")
+                    .font(BinderTheme.captionFont.weight(.semibold))
+                    .foregroundStyle(BinderTheme.textPrimary)
+                ForEach(otherProjectAlerts.prefix(3), id: \.slug) { proj in
+                    if let firstItem = proj.atOrPastDueItems.first {
+                        Button("\(proj.name) (\(proj.atOrPastDueItems.count)) → \(firstItem.sectionTitle)") {
+                            requestNavigation(.searchResult(proj.slug, firstItem.sectionSlug))
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, BinderTheme.spacingMD)
+            .padding(.vertical, 5)
+            .background(BinderTheme.warningBackground.opacity(0.75))
+        }
+    }
+
+    private func consumePendingSectionJumpIfNeeded() {
+        guard let target = appState.pendingSectionJump else { return }
+        appState.pendingSectionJump = nil
+        requestNavigation(.searchResult(target.projectSlug, target.sectionSlug))
     }
 
     private var topChromeBar: some View {
@@ -727,6 +849,14 @@ struct MainWindowView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
+                    let sectionUrgent = appState.selectedProjectDueItems.filter { $0.sectionSlug == section.slug && $0.isAtOrPastDue }
+                    if !sectionUrgent.isEmpty {
+                        let sectionBlocking = sectionUrgent.contains(where: \.isBlocking)
+                        Image(systemName: sectionBlocking ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(sectionBlocking ? BinderTheme.dangerText : BinderTheme.warningText)
+                            .font(.caption)
+                            .help("\(sectionUrgent.count) due/overdue item(s) in \(section.title)")
+                    }
                     if section.slug == selectedSectionSlug && isDraftDirty {
                         Image(systemName: "circle.fill")
                             .font(.system(size: 7))
@@ -1008,7 +1138,7 @@ struct MainWindowView: View {
         switch status {
         case .applied: color = .green
         case .pending, .deferred: color = .orange
-        case .rejected, .stale, .expired, .failed: color = .red
+        case .rejected, .stale, .expired, .failed, .dueItemsBlocking: color = .red
         }
         return Text(status.rawValue)
             .font(BinderTheme.badgeFont)

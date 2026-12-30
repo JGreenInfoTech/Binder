@@ -58,7 +58,8 @@ struct BinderCoreTestRunner {
             ("Additive section edits, replace_all, and update_section exclusivity", testAdditiveEditsReplaceAllAndExclusivity),
             ("Heading subtrees, TOC, search heading attribution, and set_preset", testHeadingSubsectionsSearchAttributionAndPresets),
             ("Pre-commit secret scanner, redaction exemption, and Always Ask escalation", testSecretScannerGuardrailAndRedactionExemption),
-            ("Nested 4-backtick fences, multi-op create+preset, rebase conflict, FTS5 multiline, and secret precision", testReviewHardeningEdgeCases)
+            ("Nested 4-backtick fences, multi-op create+preset, rebase conflict, FTS5 multiline, and secret precision", testReviewHardeningEdgeCases),
+            ("Strict due-date write gate, due vs review safety valves, override escalation, and notification planner", testStrictDueDateWriteGateSafetyValvesAndNotificationPlanning)
         ]
 
         var passed = 0
@@ -2053,5 +2054,385 @@ struct BinderCoreTestRunner {
         let srcFindings = SecretScanner.scanRequest(sourceLeakReq)
         try expect(srcFindings.count == 1 && srcFindings[0].location == "ops[0].source",
                    "Expected secret in add_clip.source to be caught, got \(srcFindings)")
+    }
+
+    static func testStrictDueDateWriteGateSafetyValvesAndNotificationPlanning() throws {
+        let (tempDir, store) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let git = GitRepository(rootURL: tempDir)
+        let applier = ProposalApplier(store: store, git: git)
+
+        let (slug, initCfg, initPaths) = try store.createProject(name: "IT Voice")
+        try git.commit(paths: initPaths, actor: "user", reason: "Init IT Voice")
+
+        let instructions = AgentInstructions.markdown(project: slug, config: initCfg)
+        try expect(instructions.contains("due_items_blocking") && instructions.contains("allow_overdue_write"))
+
+        let dueLine1 = "  - **Lift temporary AV exclusions [due: 2026-12-31]:** Remove Universal UUIDs after VDF rollout"
+        let dueLine2 = "- **Hatz M365 Model Switch (1st of Month) [due: 2027-01-01]:** Switch HATZ_MODEL to pinned model"
+        let reviewLine = "- **Quarterly RMM policy check** [review: 2026-12-28]: Verify alert thresholds"
+        let futureDueLine = "- **Renew wildcard cert [due: 2027-01-03]:** Within 48h lookahead"
+
+        let oq0 = try store.readSection(project: slug, section: "open-questions")
+        _ = try store.updateSection(
+            project: slug,
+            section: "open-questions",
+            baseVersion: oq0.baseVersion,
+            newContent: """
+            # Open Questions
+
+            \(dueLine1)
+            \(dueLine2)
+            \(reviewLine)
+            \(futureDueLine)
+            - **[x] Bold completed task** [due: 2026-12-20]
+            - [x] Completed task above standalone comment
+            <!-- due: 2026-12-20 -->
+            """
+        )
+        let (inboxClip, clipPath) = try store.addTextClip(project: slug, text: "Unfiled finding", id: "clip0001")
+        try git.commit(paths: ["\(slug)/sections/open-questions.md", clipPath], actor: "user", reason: "Seed due items")
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let jan1 = BinderUtilities.parseISO8601("2027-01-01T14:00:00Z")!
+
+        // 1. Scan distinguishes `due:` (blocking when today >= due_date) vs `review:` (never blocking) vs 48h lookahead,
+        //    and preserves verbatim due lines + baseVersion + line numbers while ignoring completed bold/standalone items.
+        let oq1 = try store.readSection(project: slug, section: "open-questions")
+        let allReminders = try store.scanDueItems(project: slug, lookaheadDays: 2, referenceDate: jan1, timeZone: utc)
+        try expect(allReminders.count == 4, "Expected 4 active reminders (2 blocking due, 1 overdue review, 1 lookahead due), got \(allReminders)")
+
+        let urgent = try store.scanDueItems(project: slug, lookaheadDays: 0, referenceDate: jan1, timeZone: utc)
+        try expect(urgent.count == 3)
+        let blocking = urgent.filter(\.isBlocking)
+        try expect(blocking.count == 2)
+        try expect(blocking[0].dueDate == "2026-12-31" && blocking[0].isOverdue && blocking[0].line == dueLine1 && blocking[0].baseVersion == oq1.baseVersion)
+        try expect(blocking[1].dueDate == "2027-01-01" && blocking[1].isDueToday && blocking[1].line == dueLine2 && blocking[1].baseVersion == oq1.baseVersion)
+        let reviewItems = urgent.filter { $0.kind == .review }
+        try expect(reviewItems.count == 1 && reviewItems[0].isOverdue && !reviewItems[0].isBlocking && reviewItems[0].line == reviewLine)
+
+        // Adversarial cue parsing: multi-cue line (`review` earlier + `due` today) stays blocking `.due`,
+        // and sandwiched strikethrough `~~old~~ active ~~old2~~` is NOT treated as completed.
+        var advSections = try store.readAllSections(project: slug)
+        advSections["overview"] = SectionContent(
+            slug: "overview",
+            title: "Overview",
+            style: .prose,
+            content: """
+            # Overview
+            - [review: 2026-12-15] [due: 2027-01-01] Multi-cue active deadline
+            - ~~Old note~~ Still active task ~~second old note~~ <!-- due: 2026-12-30 -->
+            """,
+            estimatedTokens: 20
+        )
+        let advDue = ContextPackBuilder.scanDueReminders(
+            config: initCfg,
+            sections: advSections,
+            referenceDate: jan1,
+            lookaheadDays: 0,
+            timeZone: utc
+        ).filter { $0.sectionSlug == "overview" }
+        try expect(advDue.count == 2 && advDue.allSatisfy(\.isBlocking), "Adversarial multi-cue / sandwich-strike failed: \(advDue)")
+
+        // 2. Hard write-gate rejects unrelated `update_section`, same-section non-resolving `append`, `file_clip`, `create_section`, and `delete(section:)`
+        let arch0 = try store.readSection(project: slug, section: "architecture")
+        let blockedUpdate = applier.apply(
+            ProposalRequest(
+                id: "p_blk0001",
+                project: slug,
+                agent: "agent-1",
+                reason: "Add unrelated architecture notes",
+                ops: [.updateSection(section: "architecture", baseVersion: arch0.baseVersion, append: "- New endpoint")]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(blockedUpdate.status == .dueItemsBlocking, "Expected due_items_blocking, got \(blockedUpdate)")
+        try expect(blockedUpdate.blockingDueItems?.count == 2)
+        try expect(blockedUpdate.blockingDueItems?.map(\.line) == [dueLine1, dueLine2])
+        try expect(blockedUpdate.sectionVersions?["open-questions"] == oq1.baseVersion)
+        try expect(try store.readSection(project: slug, section: "architecture").content == arch0.content)
+
+        // Same-section append that leaves blocking items untouched must return the untouched ON-DISK baseVersion!
+        let blockedSameSec = applier.apply(
+            ProposalRequest(
+                id: "p_blk0002",
+                project: slug,
+                agent: "agent-1",
+                reason: "Append unrelated question without fixing due items",
+                ops: [.updateSection(section: "open-questions", baseVersion: oq1.baseVersion, append: "- Unrelated question")]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(blockedSameSec.status == .dueItemsBlocking)
+        try expect(blockedSameSec.blockingDueItems?.allSatisfy { $0.baseVersion == oq1.baseVersion } == true,
+                   "Expected untouched on-disk baseVersion \(oq1.baseVersion), got \(String(describing: blockedSameSec.blockingDueItems))")
+
+        let blockedFileClip = applier.apply(
+            ProposalRequest(
+                id: "p_blk0003",
+                project: slug,
+                agent: "agent-1",
+                reason: "File clip while due items block",
+                ops: [.fileClip(clipID: inboxClip.id, section: "overview", position: "bottom")]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(blockedFileClip.status == .dueItemsBlocking)
+        try expect(try store.listInbox(project: slug).map(\.id) == [inboxClip.id])
+
+        let blockedCreateSec = applier.apply(
+            ProposalRequest(
+                id: "p_blk0004",
+                project: slug,
+                agent: "agent-1",
+                reason: "Create new section while due items block",
+                ops: [.createSection(title: "Runbooks", after: "overview")]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(blockedCreateSec.status == .dueItemsBlocking)
+        try expect(!(try store.loadProjectConfig(slug: slug).sections.contains { $0.slug == "runbooks" }))
+
+        let ref0 = try store.readSection(project: slug, section: "references")
+        let blockedDeleteSec = applier.apply(
+            ProposalRequest(
+                id: "p_blk0005",
+                project: slug,
+                agent: "agent-1",
+                reason: "Delete unrelated section while due items block",
+                ops: [.delete(target: .section("references"), baseVersion: ref0.baseVersion)]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(blockedDeleteSec.status == .dueItemsBlocking)
+
+        // Rescheduling an overdue item to TODAY (`2027-01-01`) leaves `today >= due_date`, so it must remain blocking!
+        let rescheduledToToday = applier.apply(
+            ProposalRequest(
+                id: "p_blk0006",
+                project: slug,
+                agent: "agent-1",
+                reason: "Move overdue item to today",
+                ops: [.updateSection(
+                    section: "open-questions",
+                    baseVersion: oq1.baseVersion,
+                    edits: [SectionEdit(find: "[due: 2026-12-31]", replace: "[due: 2027-01-01]")]
+                )]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(rescheduledToToday.status == .dueItemsBlocking)
+
+        // 3. Safety valve (a): Inbox capture (`add_clip`) & inbox archive stay open while due items are blocking!
+        let openAddClip = applier.apply(
+            ProposalRequest(
+                id: "p_open001",
+                project: slug,
+                agent: "agent-1",
+                reason: "Capture urgent finding to inbox",
+                ops: [.addClip(text: "Captured finding while locked", source: "Datto EDR", note: "Triage")]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(openAddClip.status == .applied && openAddClip.createdClips?.count == 1)
+        let openArchive = applier.apply(
+            ProposalRequest(
+                id: "p_open002",
+                project: slug,
+                agent: "agent-1",
+                reason: "Archive inbox clip",
+                ops: [.archiveClips(clipIDs: [inboxClip.id])]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(openArchive.status == .applied)
+
+        // 4. Safety valve (c): `allow_overdue_write: true` JSON round-trip, Always Ask policy escalation (even with active 1-hour trust!), and override application
+        var policyEngine = ProposalPolicyEngine()
+        let policies = ProjectPolicies()
+        let normalEditReq = ProposalRequest(
+            id: "p_pol_norm",
+            project: slug,
+            agent: "agent-1",
+            reason: "Normal edit",
+            ops: [.updateSection(section: "architecture", baseVersion: arch0.baseVersion, append: "- a")]
+        )
+        policyEngine.grantTrust(for: normalEditReq, policy: .ask, now: jan1)
+        try expect(policyEngine.evaluate(request: normalEditReq, policies: policies, now: jan1) == .autoApply)
+
+        let overrideReq = ProposalRequest(
+            id: "p_pol_ovr",
+            project: slug,
+            agent: "agent-1",
+            reason: "User-authorized urgent architecture hotfix",
+            ops: [.updateSection(section: "architecture", baseVersion: arch0.baseVersion, append: "- Urgent hotfix note")],
+            created: jan1,
+            allowOverdueWrite: true
+        )
+        // Must ignore active 1-hour trust window and escalate to `.alwaysAsk`!
+        try expect(PolicyEvaluator.effectivePolicy(for: overrideReq, policies: policies) == .alwaysAsk)
+        try expect(policyEngine.evaluate(request: overrideReq, policies: policies, now: jan1) == .requireReview(.alwaysAsk))
+
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let encodedOverride = try enc.encode(overrideReq)
+        try expect(String(decoding: encodedOverride, as: UTF8.self).contains("\"allow_overdue_write\":true"))
+        let decodedOverride = try dec.decode(ProposalRequest.self, from: encodedOverride)
+        try expect(decodedOverride == overrideReq && decodedOverride.allowOverdueWrite == true)
+
+        let overridePreview = try applier.preview(overrideReq, now: jan1, timeZone: utc)
+        try expect(overridePreview.blockingDueItems.count == 2)
+        let overrideApplied = applier.apply(overrideReq, reviewerNote: "Approved urgent hotfix", now: jan1, timeZone: utc)
+        try expect(overrideApplied.status == .applied)
+
+        // 5. Incremental and full due-item resolution via in-memory simulation:
+        //    5a. Resolving 1 of 2 items WHILE sneaking in an unrelated edit to `architecture` is still rejected (returning both on-disk items)!
+        let arch1 = try store.readSection(project: slug, section: "architecture")
+        let sneakyPartial = applier.apply(
+            ProposalRequest(
+                id: "p_res_snk",
+                project: slug,
+                agent: "agent-1",
+                reason: "Resolve 1 item and sneak architecture edit",
+                ops: [
+                    .updateSection(
+                        section: "open-questions",
+                        baseVersion: oq1.baseVersion,
+                        edits: [SectionEdit(find: dueLine1, replace: "  - [x] **Lift temporary AV exclusions [due: 2026-12-31]:** Removed")]
+                    ),
+                    .updateSection(section: "architecture", baseVersion: arch1.baseVersion, append: "- Sneaky note")
+                ]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(sneakyPartial.status == .dueItemsBlocking && sneakyPartial.blockingDueItems?.count == 2)
+
+        //    5b. Resolving item 1 (`[x]`) alone strictly reduces blocking count (2 -> 1) and is ALLOWED!
+        let resolveFirst = applier.apply(
+            ProposalRequest(
+                id: "p_res_001",
+                project: slug,
+                agent: "agent-1",
+                reason: "Check off temporary AV exclusions",
+                ops: [.updateSection(
+                    section: "open-questions",
+                    baseVersion: oq1.baseVersion,
+                    edits: [SectionEdit(find: dueLine1, replace: "  - [x] **Lift temporary AV exclusions [due: 2026-12-31]:** Removed")]
+                )]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(resolveFirst.status == .applied, "Expected partial due-item resolution to succeed, got \(resolveFirst)")
+
+        //    5c. Resolving item 2 (rescheduling to `2027-01-10`) AND logging in `decisions` in one atomic batch leaves 0 blocking items -> ALLOWED!
+        let oq2Ver = resolveFirst.sectionVersions!["open-questions"]!
+        let dec0 = try store.readSection(project: slug, section: "decisions")
+        let resolveSecondAndLog = applier.apply(
+            ProposalRequest(
+                id: "p_res_002",
+                project: slug,
+                agent: "agent-1",
+                reason: "Reschedule Hatz switch and log decision",
+                ops: [
+                    .updateSection(
+                        section: "open-questions",
+                        baseVersion: oq2Ver,
+                        edits: [SectionEdit(find: "[due: 2027-01-01]", replace: "[due: 2027-01-10]")]
+                    ),
+                    .updateSection(
+                        section: "decisions",
+                        baseVersion: dec0.baseVersion,
+                        prependAfterTitle: "## 2027-01-01 — Deferred Hatz switch\nRescheduled to 2027-01-10."
+                    )
+                ]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(resolveSecondAndLog.status == .applied, "Expected atomic full resolution + decision log to succeed, got \(resolveSecondAndLog)")
+
+        //    5d. Safety valve (b): Overdue `[review: 2026-12-28]` is STILL active and surfaced, yet does NOT block unrelated section writes!
+        let remainingUrgent = try store.scanDueItems(project: slug, lookaheadDays: 0, referenceDate: jan1, timeZone: utc)
+        try expect(remainingUrgent.count == 1 && remainingUrgent[0].kind == .review && remainingUrgent[0].isOverdue && !remainingUrgent[0].isBlocking)
+
+        let postResolveEdit = applier.apply(
+            ProposalRequest(
+                id: "p_res_003",
+                project: slug,
+                agent: "agent-1",
+                reason: "Normal architecture edit with only review: item overdue",
+                ops: [.updateSection(section: "architecture", baseVersion: arch1.baseVersion, append: "- Clean update after resolving due: items")]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(postResolveEdit.status == .applied, "Overdue review: item must never block section writes: \(postResolveEdit)")
+
+        // 6. DueNotificationPlanner: Quiet Mode suppression, daily deduplication, and next-day rollover re-alerting
+        // Re-introduce one blocking due item so we test notification planning across both blocking `due:` and overdue `review:` (excluding 48h future lookahead).
+        let oq3 = try store.readSection(project: slug, section: "open-questions")
+        _ = try store.updateSection(
+            project: slug,
+            section: "open-questions",
+            baseVersion: oq3.baseVersion,
+            append: "- [due: 2027-01-01] EOD ticket audit"
+        )
+        let summariesJan1 = try store.listProjects(referenceDate: jan1, timeZone: utc)
+        try expect(summariesJan1.first?.atOrPastDueItems.count == 2) // 1 overdue review + 1 due-today due (future 2027-01-03 & 2027-01-10 excluded!)
+
+        let quietPlan = DueNotificationPlanner.plan(
+            projects: summariesJan1,
+            quietMode: true,
+            previouslyNotifiedKeys: ["2026-12-31::stale-yesterday-key"],
+            referenceDate: jan1,
+            timeZone: utc
+        )
+        try expect(quietPlan.alerts.isEmpty && quietPlan.updatedNotifiedKeys.isEmpty,
+                   "Quiet Mode must suppress alerts, prune yesterday's keys, and preserve unnotified state for today")
+
+        let activePlan1 = DueNotificationPlanner.plan(
+            projects: summariesJan1,
+            quietMode: false,
+            previouslyNotifiedKeys: quietPlan.updatedNotifiedKeys,
+            referenceDate: jan1,
+            timeZone: utc
+        )
+        try expect(activePlan1.alerts.count == 2)
+        try expect(activePlan1.alerts.contains { $0.title.contains("Due Today") && $0.body.contains("EOD ticket audit") })
+        try expect(activePlan1.alerts.contains { $0.title.contains("Overdue Review") && $0.body.contains("Quarterly RMM policy check") })
+
+        // Same day second pass -> 0 duplicate notifications
+        let activePlan2 = DueNotificationPlanner.plan(
+            projects: summariesJan1,
+            quietMode: false,
+            previouslyNotifiedKeys: activePlan1.updatedNotifiedKeys,
+            referenceDate: jan1,
+            timeZone: utc
+        )
+        try expect(activePlan2.alerts.isEmpty && activePlan2.updatedNotifiedKeys == activePlan1.updatedNotifiedKeys)
+
+        // Next morning (`2027-01-02`) -> prunes 2027-01-01 keys and re-alerts unresolved overdue items
+        let jan2 = BinderUtilities.parseISO8601("2027-01-02T09:00:00Z")!
+        let summariesJan2 = try store.listProjects(referenceDate: jan2, timeZone: utc)
+        let nextDayPlan = DueNotificationPlanner.plan(
+            projects: summariesJan2,
+            quietMode: false,
+            previouslyNotifiedKeys: activePlan2.updatedNotifiedKeys,
+            referenceDate: jan2,
+            timeZone: utc
+        )
+        try expect(nextDayPlan.alerts.count == 2 && nextDayPlan.updatedNotifiedKeys.allSatisfy { $0.hasPrefix("2027-01-02::") })
     }
 }

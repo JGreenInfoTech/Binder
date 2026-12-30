@@ -205,9 +205,144 @@ ARCHIVED_ONLY_TOKEN
             name="add_clip",
             arguments=dict(text="Basic authentication/authorization uses api_key: $HATZ_API_KEY and client_secret = HATZ_CLIENT_SECRET")
         ), 21)
-        assert not clean_clip_res.get("isError") and json.loads(clean_clip_res["content"][0]["text"])["status"] == "pending", clean_clip_res
+        clean_clip_payload = json.loads(clean_clip_res["content"][0]["text"])
+        assert not clean_clip_res.get("isError") and clean_clip_payload["status"] == "pending", clean_clip_res
+        assert len(clean_clip_payload["due_items"]) == 1 and "Overdue test reminder" in clean_clip_payload["due_items"][0]["line"], clean_clip_payload
 
-        print("PASS MCP discovery, context delivery, office extraction, validation, v2.1 enhancements, client identity and activity privacy")
+        # End-to-end IT Voice scenario: 2 items at/past due date surfaced across ALL project read/write tools + due_items_blocking gate
+        it_voice = root / "it-voice"
+        (it_voice / "sections").mkdir(parents=True)
+        (it_voice / "inbox").mkdir(parents=True)
+        (it_voice / "archive").mkdir(parents=True)
+        (it_voice / "files").mkdir(parents=True)
+        due_line_a = "- **Lift temporary AV exclusions [due: 2000-01-01]:** Remove 3 Universal UUIDs"
+        due_line_b = "- **Hatz M365 Model Switch** <!-- due: 2000-01-02 -->: Pin fast model"
+        review_line_c = "- **Monthly SLA check-in [review: 2000-01-03]:** Non-blocking review"
+        (it_voice / "sections/overview.md").write_text("# Overview\n\nIT Voice MSP operations.\n")
+        (it_voice / "sections/open-questions.md").write_text(f"# Open Questions\n\n{due_line_a}\n{due_line_b}\n{review_line_c}\n")
+        (it_voice / "sections/references.md").write_text("# References\n\n## Datto EDR\nOperational notes.\n")
+        (it_voice / "project.yaml").write_text("""name: IT Voice
+sections:
+  - slug: overview
+    title: Overview
+  - slug: open-questions
+    title: Open Questions
+  - slug: references
+    title: References
+context_pack:
+  budget: 800
+  include: [overview]
+""")
+        (it_voice / "inbox/2026-12-30-ivclip01.md").write_text("""---
+id: ivclip01
+captured: '2026-12-30T10:00:00Z'
+source_app: Datto
+kind: text
+tokens: 5
+tokens_exact: false
+---
+Quarantine sample clip
+""")
+
+        # 1. list_projects surfaces due_items + blocking_due_count in JSON and alert block
+        lp_res = send("tools/call", dict(name="list_projects", arguments={}), 22)
+        lp_json = json.loads(lp_res["content"][0]["text"])
+        iv_proj = [p for p in lp_json if p["slug"] == "it-voice"][0]
+        assert iv_proj["blocking_due_count"] == 2 and len(iv_proj["due_items"]) == 3, iv_proj
+        assert due_line_a in lp_res["content"][1]["text"] and due_line_b in lp_res["content"][1]["text"], lp_res
+
+        # 2. get_context_pack surfaces due lines even when open-questions is NOT in recipe, when due_lookahead_days=-1, or when budget_tokens is tiny
+        for idx, extra_args in enumerate([{}, {"due_lookahead_days": -1}, {"budget_tokens": 20}]):
+            cp_args = dict(project="it-voice", **extra_args)
+            cp_res = send("tools/call", dict(name="get_context_pack", arguments=cp_args), 23 + idx)
+            cp_combined = "\n".join(b["text"] for b in cp_res["content"])
+            assert due_line_a in cp_combined and due_line_b in cp_combined, (extra_args, cp_combined)
+
+        # 3. read_section (single & batched) on `references` STILL returns `open-questions`'s due lines!
+        rs_single = send("tools/call", dict(name="read_section", arguments=dict(project="it-voice", section="references")), 26)
+        rs_single_all = "\n".join(b["text"] for b in rs_single["content"])
+        assert due_line_a in rs_single["content"][0]["text"] and due_line_b in rs_single["content"][0]["text"], rs_single
+        assert due_line_a in rs_single_all and due_line_b in rs_single_all, rs_single
+
+        rs_batch = send("tools/call", dict(name="read_section", arguments=dict(project="it-voice", sections=["references"])), 27)
+        rs_batch_items = json.loads(rs_batch["content"][0]["text"])
+        assert len(rs_batch_items[0]["project_due_items"]) == 3, rs_batch_items
+        assert due_line_a in rs_batch["content"][1]["text"] and due_line_b in rs_batch["content"][1]["text"], rs_batch
+
+        # 4. list_inbox, read_clip, and search (even on 0 search hits!) return both due lines
+        li_res = send("tools/call", dict(name="list_inbox", arguments=dict(project="it-voice")), 28)
+        assert len(json.loads(li_res["content"][0]["text"])) == 1
+        assert due_line_a in li_res["content"][1]["text"] and due_line_b in li_res["content"][1]["text"], li_res
+
+        rc_res = send("tools/call", dict(name="read_clip", arguments=dict(project="it-voice", clip_id="ivclip01")), 29)
+        assert due_line_a in rc_res["content"][0]["text"] and due_line_b in rc_res["content"][0]["text"], rc_res
+
+        sr_res = send("tools/call", dict(name="search", arguments=dict(project="it-voice", query="NONEXISTENT_QUERY_XYZ")), 30)
+        assert json.loads(sr_res["content"][0]["text"]) == []
+        assert due_line_a in sr_res["content"][1]["text"] and due_line_b in sr_res["content"][1]["text"], sr_res
+
+        # 5. add_clip stays open (never blocked) while returning due_items & due_alert
+        iv_clip_res = send("tools/call", dict(name="add_clip", arguments=dict(project="it-voice", text="Urgent ticket note")), 31)
+        iv_clip_json = json.loads(iv_clip_res["content"][0]["text"])
+        assert not iv_clip_res.get("isError") and iv_clip_json["status"] == "pending", iv_clip_res
+        assert len(iv_clip_json["due_items"]) == 3 and due_line_a in iv_clip_json["due_alert"] and due_line_b in iv_clip_json["due_alert"], iv_clip_json
+
+        # 6. propose_changes hard-rejects unrelated section writes with `due_items_blocking` (including exact lines & base_version)
+        iv_ref_ver = [s["base_version"] for s in iv_proj["sections"] if s["slug"] == "references"][0]
+        blocked_res = send("tools/call", dict(
+            name="propose_changes",
+            arguments=dict(
+                project="it-voice",
+                reason="Update Datto EDR notes while overdue",
+                ops=[dict(op="update_section", section="references", base_version=iv_ref_ver, append="- Unrelated note")]
+            )
+        ), 32)
+        blocked_json = json.loads(blocked_res["content"][0]["text"])
+        assert blocked_res["isError"] and blocked_json["status"] == "due_items_blocking", blocked_res
+        assert [d["line"] for d in blocked_json["blocking_due_items"]] == [due_line_a, due_line_b], blocked_json
+        oq_ver = blocked_json["section_versions"]["open-questions"]
+        assert len(oq_ver) == 8 and all(d["base_version"] == oq_ver for d in blocked_json["blocking_due_items"]), blocked_json
+
+        # 7. propose_changes with allow_overdue_write=True queues as pending and persists allow_overdue_write in request JSON
+        assert "allow_overdue_write" in propose_tool["inputSchema"]["properties"], propose_tool
+        ovr_res = send("tools/call", dict(
+            name="propose_changes",
+            arguments=dict(
+                project="it-voice",
+                reason="User-approved override",
+                allow_overdue_write=True,
+                ops=[dict(op="update_section", section="references", base_version=iv_ref_ver, append="- Override note")]
+            )
+        ), 33)
+        ovr_json = json.loads(ovr_res["content"][0]["text"])
+        assert not ovr_res.get("isError") and ovr_json["status"] == "pending", ovr_res
+        req_on_disk = json.loads((root / f".binder/proposals/{ovr_json['proposal_id']}.request.json").read_text())
+        assert req_on_disk["allow_overdue_write"] is True, req_on_disk
+
+        # 8. propose_changes resolving the 2 blocking `due:` items (leaving overdue `review:` untouched) + updating `references` is ALLOWED!
+        resolve_res = send("tools/call", dict(
+            name="propose_changes",
+            arguments=dict(
+                project="it-voice",
+                reason="Resolve both blocking due items and update references",
+                ops=[
+                    dict(
+                        op="update_section",
+                        section="open-questions",
+                        base_version=oq_ver,
+                        edits=[
+                            dict(find=due_line_a, replace="- [x] **Lift temporary AV exclusions [due: 2000-01-01]:** Done"),
+                            dict(find=due_line_b, replace=f"~~{due_line_b}~~")
+                        ]
+                    ),
+                    dict(op="update_section", section="references", base_version=iv_ref_ver, append="- Clean update after resolving deadlines")
+                ]
+            )
+        ), 34)
+        resolve_json = json.loads(resolve_res["content"][0]["text"])
+        assert not resolve_res.get("isError") and resolve_json["status"] == "pending", resolve_res
+
+        print("PASS MCP discovery, context delivery, office extraction, validation, v2.1 enhancements, due-date enforcement, client identity and activity privacy")
     finally:
         server.terminate()
         server.wait(timeout=5)

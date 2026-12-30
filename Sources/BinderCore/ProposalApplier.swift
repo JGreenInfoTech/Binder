@@ -54,6 +54,11 @@ public struct ProposalPreview: Sendable, Equatable {
     public let staleReason: String?
     public let conflict: StaleConflictInfo?
     public let secretFindings: [SecretFinding]
+    public let blockingDueItems: [DueReminderItem]
+
+    public var isBlockedByDueItems: Bool {
+        !blockingDueItems.isEmpty
+    }
 
     public init(
         proposalID: String,
@@ -64,7 +69,8 @@ public struct ProposalPreview: Sendable, Equatable {
         isStale: Bool = false,
         staleReason: String? = nil,
         conflict: StaleConflictInfo? = nil,
-        secretFindings: [SecretFinding] = []
+        secretFindings: [SecretFinding] = [],
+        blockingDueItems: [DueReminderItem] = []
     ) {
         self.proposalID = proposalID
         self.project = project
@@ -75,6 +81,7 @@ public struct ProposalPreview: Sendable, Equatable {
         self.staleReason = staleReason
         self.conflict = conflict
         self.secretFindings = secretFindings
+        self.blockingDueItems = blockingDueItems
     }
 }
 
@@ -110,15 +117,22 @@ public struct ProposalApplier: Sendable {
     }
 
     /// Simulates all operations sequentially against an in-memory working copy of the project.
-    private func simulate(_ request: ProposalRequest) throws -> PlannedPlan {
+    private func simulate(
+        _ request: ProposalRequest,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) throws -> PlannedPlan {
         try BinderUtilities.validateIdentifier(request.project, kind: "project")
-        var workingConfig = try store.loadProjectConfig(slug: request.project)
+        let initialConfig = try store.loadProjectConfig(slug: request.project)
+        var workingConfig = initialConfig
         var configChanged = false
 
+        var initialSections: [String: SectionContent] = [:]
         var workingSections: [String: String] = [:]
         var sectionVersions: [String: String] = [:]
         for def in workingConfig.sections {
             let sec = try store.readSection(project: request.project, section: def.slug)
+            initialSections[def.slug] = sec
             workingSections[def.slug] = sec.content
             sectionVersions[def.slug] = sec.baseVersion
         }
@@ -643,13 +657,92 @@ public struct ProposalApplier: Sendable {
             return CreatedSectionInfo(slug: def.slug, title: def.title, baseVersion: version)
         }
 
+        // Evaluate strict due-date section-write gate (`today >= due_date` for `due:` cues; `review:` never blocks).
+        var blockingDueItems: [DueReminderItem] = []
+        if request.ops.contains(where: \.isGatedSectionWrite) {
+            let beforeBlocking = ContextPackBuilder.scanDueReminders(
+                config: initialConfig,
+                sections: initialSections,
+                referenceDate: now,
+                lookaheadDays: 0,
+                timeZone: timeZone
+            ).filter(\.isBlocking)
+
+            if !beforeBlocking.isEmpty {
+                var finalSections: [String: SectionContent] = [:]
+                for def in workingConfig.sections {
+                    let content = workingSections[def.slug] ?? ""
+                    finalSections[def.slug] = SectionContent(
+                        slug: def.slug,
+                        title: def.title,
+                        style: def.effectiveStyle,
+                        content: content,
+                        estimatedTokens: store.estimator.estimate(content),
+                        purpose: def.normalizedPurpose
+                    )
+                }
+                let afterBlocking = ContextPackBuilder.scanDueReminders(
+                    config: workingConfig,
+                    sections: finalSections,
+                    referenceDate: now,
+                    lookaheadDays: 0,
+                    timeZone: timeZone
+                ).filter(\.isBlocking)
+
+                if !afterBlocking.isEmpty {
+                    let hasCreateOrFileClip = request.ops.contains { op in
+                        switch op {
+                        case .createSection, .fileClip: return true
+                        default: return false
+                        }
+                    }
+                    let mutatedSectionSlugs = Set(request.ops.compactMap { op -> String? in
+                        switch op {
+                        case .updateSection(let slug, _, _, _, _, _, _, _):
+                            return slug
+                        case .delete(let target, _):
+                            if case .section(let slug) = target { return slug }
+                            return nil
+                        default:
+                            return nil
+                        }
+                    })
+                    let beforeBySection = Dictionary(grouping: beforeBlocking, by: \.sectionSlug)
+                    let afterBySection = Dictionary(grouping: afterBlocking, by: \.sectionSlug)
+                    let noNewBlockingItemsIntroduced = afterBlocking.allSatisfy { afterItem in
+                        beforeBlocking.contains {
+                            $0.sectionSlug == afterItem.sectionSlug
+                                && $0.dueDate == afterItem.dueDate
+                                && $0.summary == afterItem.summary
+                        }
+                    }
+                    let strictlyResolvesExistingBlockingOnly = !hasCreateOrFileClip
+                        && !mutatedSectionSlugs.isEmpty
+                        && noNewBlockingItemsIntroduced
+                        && mutatedSectionSlugs.allSatisfy { slug in
+                            let beforeCount = beforeBySection[slug]?.count ?? 0
+                            let afterCount = afterBySection[slug]?.count ?? 0
+                            return beforeCount > 0 && afterCount < beforeCount
+                        }
+                        && afterBlocking.count < beforeBlocking.count
+
+                    if !strictlyResolvesExistingBlockingOnly {
+                        // Return all currently active on-disk blocking items (`beforeBlocking`) so every `base_version`,
+                        // `line_number`, and `line` matches the untouched on-disk files for 1-turn recovery.
+                        blockingDueItems = beforeBlocking
+                    }
+                }
+            }
+        }
+
         let preview = ProposalPreview(
             proposalID: request.id,
             project: request.project,
             operations: opPreviews,
             totalAddedTokens: totalAdded,
             totalRemovedTokens: totalRemoved,
-            secretFindings: secretFindings
+            secretFindings: secretFindings,
+            blockingDueItems: blockingDueItems
         )
         return PlannedPlan(
             preview: preview,
@@ -679,14 +772,21 @@ public struct ProposalApplier: Sendable {
             operations = [.archiveClips(clipIDs: ids)]
             reason = "Archive \(ids.count) clips in \(project)"
         }
-        let result = apply(ProposalRequest(project: project, agent: "user", reason: reason, ops: operations))
+        let result = apply(
+            ProposalRequest(project: project, agent: "user", reason: reason, ops: operations),
+            enforceDueGate: false
+        )
         guard result.status == .applied else {
             throw BinderError.invalidOperation(result.error ?? result.note ?? "Could not organize inbox.")
         }
     }
 
-    public func preview(_ request: ProposalRequest) throws -> ProposalPreview {
-        try simulate(request).preview
+    public func preview(
+        _ request: ProposalRequest,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) throws -> ProposalPreview {
+        try simulate(request, now: now, timeZone: timeZone).preview
     }
 
     /// Truly atomic all-or-nothing application: validates the full op sequence in-memory first,
@@ -696,7 +796,9 @@ public struct ProposalApplier: Sendable {
         _ request: ProposalRequest,
         overrideOps: [ProposalOperation]? = nil,
         reviewerNote: String? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        timeZone: TimeZone = .current,
+        enforceDueGate: Bool = true
     ) -> ProposalResult {
         if isExpired(request, now: now) {
             return ProposalResult(
@@ -714,7 +816,7 @@ public struct ProposalApplier: Sendable {
 
         let plan: PlannedPlan
         do {
-            plan = try simulate(effectiveRequest)
+            plan = try simulate(effectiveRequest, now: now, timeZone: timeZone)
         } catch let err as BinderError {
             if case .staleVersion = err {
                 return ProposalResult(id: request.id, status: .stale, decidedAt: now, error: err.localizedDescription)
@@ -731,6 +833,22 @@ public struct ProposalApplier: Sendable {
                 decidedAt: now,
                 error: plan.preview.staleReason,
                 conflict: plan.preview.conflict
+            )
+        }
+
+        if enforceDueGate && !plan.preview.blockingDueItems.isEmpty && !effectiveRequest.allowOverdueWrite {
+            let blocking = plan.preview.blockingDueItems
+            let versions = Dictionary(
+                blocking.map { ($0.sectionSlug, $0.baseVersion) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            return ProposalResult(
+                id: request.id,
+                status: .dueItemsBlocking,
+                decidedAt: now,
+                error: "Project '\(effectiveRequest.project)' has \(blocking.count) due/overdue deadline(s) blocking unrelated section writes. Resolve (check off [x], strike ~~…~~, remove, or reschedule) the due item(s) first, or ask the user before setting allow_overdue_write: true.",
+                sectionVersions: versions,
+                blockingDueItems: blocking
             )
         }
 

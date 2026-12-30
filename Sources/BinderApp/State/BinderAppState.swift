@@ -3,6 +3,12 @@ import BinderCore
 import Foundation
 import Observation
 
+struct SectionJumpTarget: Equatable, Sendable {
+    let id = UUID()
+    let projectSlug: String
+    let sectionSlug: String
+}
+
 @MainActor
 @Observable
 final class BinderAppState {
@@ -12,7 +18,10 @@ final class BinderAppState {
     let hotKeyManager: GlobalHotKeyManager
     let proposalWatcher: ProposalWatcher
     let externalEditWatcher: ExternalEditWatcher
+    let dueNotificationManager = DueNotificationManager()
     private var appLock: AppLock?
+    private var dayChangeObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
 
     var projects: [ProjectSummary] = []
     var recentProjectSlugs: [String] = []
@@ -21,7 +30,9 @@ final class BinderAppState {
     var inboxClips: [Clip] = []
     var archivedClips: [Clip] = []
     var sections: [SectionContent] = []
+    var selectedProjectDueItems: [DueReminderItem] = []
     var projectFiles: [URL] = []
+    var pendingSectionJump: SectionJumpTarget?
     private(set) var historyRevision = 0
     var historyCommits: [GitCommit]?
 
@@ -50,6 +61,7 @@ final class BinderAppState {
     var lastError: String?
 
     var onRequestOpenCapture: ((CapturedInput?, URL?) -> Void)?
+    var onDueStatusChanged: (() -> Void)?
 
     private let recentKey = "binder.recentProjectSlugs"
     private let alwaysShowSectionPickerKey = "binder.alwaysShowSectionPicker"
@@ -116,9 +128,36 @@ final class BinderAppState {
         refreshAll()
         self.proposalWatcher.start()
         self.externalEditWatcher.start()
+
+        self.dayChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAll()
+            }
+        }
+        self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAll()
+            }
+        }
     }
 
     func shutdown() {
+        if let dayChangeObserver {
+            NotificationCenter.default.removeObserver(dayChangeObserver)
+            self.dayChangeObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         externalEditWatcher.stop()
         proposalWatcher.stop()
         commitScheduler.flushNow()
@@ -158,6 +197,22 @@ final class BinderAppState {
     func toggleQuietMode() {
         quietMode.toggle()
         try? appLock?.update(quietMode: quietMode)
+        handleDueItemsUpdated()
+    }
+
+    var allAtOrPastDueItems: [(project: ProjectSummary, item: DueReminderItem)] {
+        projects.flatMap { proj in
+            proj.atOrPastDueItems.map { (proj, $0) }
+        }
+    }
+
+    func requestJumpToSection(project: String, section: String) {
+        pendingSectionJump = SectionJumpTarget(projectSlug: project, sectionSlug: section)
+    }
+
+    private func handleDueItemsUpdated() {
+        dueNotificationManager.evaluateAndNotify(projects: projects, quietMode: quietMode)
+        onDueStatusChanged?()
     }
 
     func clearError() {
@@ -209,8 +264,10 @@ final class BinderAppState {
             inboxClips = []
             archivedClips = []
             sections = []
+            selectedProjectDueItems = []
             projectFiles = []
             historyCommits = nil
+            handleDueItemsUpdated()
             return
         }
         do {
@@ -219,6 +276,7 @@ final class BinderAppState {
             let archive = try store.listArchive(project: slug)
             let map = try store.readAllSections(project: slug, config: config)
             let loadedSections = config.sections.compactMap { map[$0.slug] }
+            let dueItems = ContextPackBuilder.scanDueReminders(config: config, sections: map)
             let files: [URL]
             let filesDir = store.filesURL(for: slug)
             if let urls = try? FileManager.default.contentsOfDirectory(
@@ -239,9 +297,14 @@ final class BinderAppState {
             inboxClips = inbox
             archivedClips = archive
             sections = loadedSections
+            selectedProjectDueItems = dueItems
+            if let idx = projects.firstIndex(where: { $0.slug == slug }) {
+                projects[idx].dueItems = dueItems
+            }
             projectFiles = files
             historyCommits = nil
             historyRevision += 1
+            handleDueItemsUpdated()
         } catch {
             lastError = error.localizedDescription
         }

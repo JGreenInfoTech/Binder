@@ -37,6 +37,15 @@ public struct ProjectSummary: Sendable, Equatable {
     public var totalTokens: Int
     public var defaultRecipe: ContextPackRecipe
     public var contextPresets: [String: ContextPackRecipe] = [:]
+    public var dueItems: [DueReminderItem] = []
+
+    public var atOrPastDueItems: [DueReminderItem] {
+        dueItems.filter(\.isAtOrPastDue)
+    }
+
+    public var blockingDueItems: [DueReminderItem] {
+        dueItems.filter(\.isBlocking)
+    }
 
     public init(
         slug: String,
@@ -49,7 +58,8 @@ public struct ProjectSummary: Sendable, Equatable {
         inboxCount: Int,
         totalTokens: Int,
         defaultRecipe: ContextPackRecipe = ContextPackRecipe(),
-        contextPresets: [String: ContextPackRecipe] = [:]
+        contextPresets: [String: ContextPackRecipe] = [:],
+        dueItems: [DueReminderItem] = []
     ) {
         self.slug = slug
         self.name = name
@@ -62,6 +72,7 @@ public struct ProjectSummary: Sendable, Equatable {
         self.totalTokens = totalTokens
         self.defaultRecipe = defaultRecipe
         self.contextPresets = contextPresets
+        self.dueItems = dueItems
     }
 }
 
@@ -207,7 +218,10 @@ public final class BinderStore: Sendable {
         }.sorted()
     }
 
-    public func listProjects() throws -> [ProjectSummary] {
+    public func listProjects(
+        referenceDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) throws -> [ProjectSummary] {
         let slugs = try listProjectSlugs()
         return try slugs.map { slug in
             let config = try loadProjectConfig(slug: slug)
@@ -226,6 +240,13 @@ public final class BinderStore: Sendable {
                     baseVersion: loaded?.baseVersion ?? BinderUtilities.versionHash(for: "")
                 )
             }
+            let dueItems = ContextPackBuilder.scanDueReminders(
+                config: config,
+                sections: sections,
+                referenceDate: referenceDate,
+                lookaheadDays: ContextPackBuilder.defaultDueLookaheadDays,
+                timeZone: timeZone
+            )
             return ProjectSummary(
                 slug: slug,
                 name: config.name,
@@ -237,9 +258,27 @@ public final class BinderStore: Sendable {
                 inboxCount: inbox.count,
                 totalTokens: sectionTokens + inboxTokens,
                 defaultRecipe: config.contextPack,
-                contextPresets: config.contextPresets
+                contextPresets: config.contextPresets,
+                dueItems: dueItems
             )
         }
+    }
+
+    public func scanDueItems(
+        project slug: String,
+        lookaheadDays: Int = ContextPackBuilder.defaultDueLookaheadDays,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) throws -> [DueReminderItem] {
+        let config = try loadProjectConfig(slug: slug)
+        let sections = try readAllSections(project: slug, config: config)
+        return ContextPackBuilder.scanDueReminders(
+            config: config,
+            sections: sections,
+            referenceDate: referenceDate,
+            lookaheadDays: lookaheadDays,
+            timeZone: timeZone
+        )
     }
 
     /// Resolves a project slug by matching `workingDirectory` (walking up parent directories to any git root)

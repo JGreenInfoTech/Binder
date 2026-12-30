@@ -84,6 +84,22 @@ public enum ProposalOperation: Codable, Sendable, Equatable {
         }
     }
 
+    /// True for operations that write, create, or delete project sections (`update_section`, `file_clip`, `create_section`, `delete` `section:<slug>`),
+    /// which are locked while a project has unresolved blocking `due:` items (`today >= due_date`).
+    public var isGatedSectionWrite: Bool {
+        switch self {
+        case .updateSection, .fileClip, .createSection:
+            return true
+        case .delete(let target, _):
+            if case .section = target {
+                return true
+            }
+            return false
+        case .addClip, .archiveClips, .reorderSections, .setPreset:
+            return false
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case op
         case text, source, note
@@ -263,6 +279,12 @@ public struct ProposalRequest: Codable, Sendable, Equatable {
     public var reason: String
     public var ops: [ProposalOperation]
     public var created: Date
+    public var allowOverdueWrite: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id, project, agent, reason, ops, created
+        case allowOverdueWrite = "allow_overdue_write"
+    }
 
     public init(
         id: String = BinderUtilities.generateShortID(length: 8, prefix: "p_"),
@@ -270,7 +292,8 @@ public struct ProposalRequest: Codable, Sendable, Equatable {
         agent: String,
         reason: String,
         ops: [ProposalOperation],
-        created: Date = Date()
+        created: Date = Date(),
+        allowOverdueWrite: Bool = false
     ) {
         self.id = id
         self.project = project
@@ -278,6 +301,31 @@ public struct ProposalRequest: Codable, Sendable, Equatable {
         self.reason = reason
         self.ops = ops
         self.created = created
+        self.allowOverdueWrite = allowOverdueWrite
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.project = try c.decode(String.self, forKey: .project)
+        self.agent = try c.decode(String.self, forKey: .agent)
+        self.reason = try c.decode(String.self, forKey: .reason)
+        self.ops = try c.decode([ProposalOperation].self, forKey: .ops)
+        self.created = try c.decode(Date.self, forKey: .created)
+        self.allowOverdueWrite = try c.decodeIfPresent(Bool.self, forKey: .allowOverdueWrite) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(project, forKey: .project)
+        try c.encode(agent, forKey: .agent)
+        try c.encode(reason, forKey: .reason)
+        try c.encode(ops, forKey: .ops)
+        try c.encode(created, forKey: .created)
+        if allowOverdueWrite {
+            try c.encode(true, forKey: .allowOverdueWrite)
+        }
     }
 }
 
@@ -289,6 +337,7 @@ public enum ProposalStatus: String, Codable, Sendable, Equatable {
     case stale
     case expired
     case failed
+    case dueItemsBlocking = "due_items_blocking"
 }
 
 public struct CreatedSectionInfo: Codable, Sendable, Equatable {
@@ -345,6 +394,7 @@ public struct ProposalResult: Codable, Sendable, Equatable {
     public var createdSections: [CreatedSectionInfo]?
     public var sectionVersions: [String: String]?
     public var conflict: StaleConflictInfo?
+    public var blockingDueItems: [DueReminderItem]?
 
     public init(
         id: String,
@@ -356,7 +406,8 @@ public struct ProposalResult: Codable, Sendable, Equatable {
         createdClips: [String]? = nil,
         createdSections: [CreatedSectionInfo]? = nil,
         sectionVersions: [String: String]? = nil,
-        conflict: StaleConflictInfo? = nil
+        conflict: StaleConflictInfo? = nil,
+        blockingDueItems: [DueReminderItem]? = nil
     ) {
         self.id = id
         self.status = status
@@ -368,6 +419,7 @@ public struct ProposalResult: Codable, Sendable, Equatable {
         self.createdSections = createdSections
         self.sectionVersions = sectionVersions
         self.conflict = conflict
+        self.blockingDueItems = blockingDueItems
     }
 }
 
@@ -375,7 +427,7 @@ public enum PolicyEvaluator {
     /// Returns the strictest PolicyLevel across all operations and touched sections.
     /// Counts `add_clip` operations in BOTH the recent 1-hour history AND the current request so a single
     /// batched proposal cannot bypass `clipBurstLimit`, and escalates proposals containing detected secrets
-    /// to `.alwaysAsk` so they never auto-apply without explicit human inspection.
+    /// or `allow_overdue_write: true` overrides to `.alwaysAsk` so they never auto-apply without explicit human inspection.
     public static func effectivePolicy(
         for request: ProposalRequest,
         policies: ProjectPolicies,
@@ -383,6 +435,9 @@ public enum PolicyEvaluator {
         clipBurstLimit: Int = 20
     ) -> PolicyLevel {
         if !SecretScanner.scanRequest(request).isEmpty {
+            return .alwaysAsk
+        }
+        if request.allowOverdueWrite {
             return .alwaysAsk
         }
         let clipsInRequest = request.ops.reduce(0) { count, op in

@@ -147,14 +147,31 @@ struct WorkspaceSidebar: View {
         )) {
             Section("Projects") {
                 ForEach(projects, id: \.slug) { project in
+                    let urgentCount = project.atOrPastDueItems.count
+                    let hasBlocking = !project.blockingDueItems.isEmpty
                     HStack(spacing: 8) {
-                        Image(systemName: "books.vertical")
+                        Image(systemName: urgentCount > 0 ? "exclamationmark.triangle.fill" : "books.vertical")
+                            .foregroundStyle(urgentCount > 0 ? (hasBlocking ? BinderTheme.dangerText : BinderTheme.warningText) : .secondary)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(project.name).lineLimit(1).fontWeight(.medium)
                             Text("~\(project.totalTokens.formatted()) tokens")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
+                        if urgentCount > 0 {
+                            Text("\(urgentCount) due")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(hasBlocking ? BinderTheme.dangerText : BinderTheme.warningText)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (hasBlocking ? BinderTheme.dangerBackground : BinderTheme.warningBackground),
+                                    in: Capsule()
+                                )
+                                .help(hasBlocking
+                                    ? "\(urgentCount) item(s) at or past due date (locking unrelated section writes)"
+                                    : "\(urgentCount) review item(s) at or past due date")
+                        }
                         if project.inboxCount > 0 {
                             Text(project.inboxCount.formatted()).font(.caption.monospacedDigit())
                                 .help("Clips in inbox")
