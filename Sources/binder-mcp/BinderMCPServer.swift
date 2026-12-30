@@ -396,7 +396,8 @@ final class BinderMCPService: Sendable {
             case "get_proposal":
                 result = try handleGetProposal(args)
             case "search":
-                project = args["project"]?.stringValue ?? pinnedProject
+                let rawProject = args["project"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                project = (rawProject?.isEmpty == false) ? rawProject : pinnedProject
                 result = try handleSearch(args)
             case "get_context_pack":
                 result = try handleGetContextPack(args, project: target())
@@ -422,9 +423,17 @@ final class BinderMCPService: Sendable {
                 return .init(content: [textBlock("Unknown tool: \(params.name)")], isError: true)
             }
         } catch let decodingError as DecodingError {
-            result = .init(content: [textBlock("Error: \(BinderUtilities.describeDecodingError(decodingError, rootLabel: "arguments"))")], isError: true)
+            var blocks: [Tool.Content] = [textBlock("Error: \(BinderUtilities.describeDecodingError(decodingError, rootLabel: "arguments"))")]
+            if let proj = project, let banner = atOrPastDueSnapshot(forProject: proj).banner {
+                blocks.append(textBlock(banner))
+            }
+            result = .init(content: blocks, isError: true)
         } catch {
-            result = .init(content: [textBlock("Error: \(error.localizedDescription)")], isError: true)
+            var blocks: [Tool.Content] = [textBlock("Error: \(error.localizedDescription)")]
+            if let proj = project, let banner = atOrPastDueSnapshot(forProject: proj).banner {
+                blocks.append(textBlock(banner))
+            }
+            result = .init(content: blocks, isError: true)
         }
 
         let failed = result.isError == true
@@ -605,9 +614,18 @@ final class BinderMCPService: Sendable {
         )
         var blocks: [Tool.Content] = [textBlock(pack.markdown)]
         let urgent = pack.dueItems.filter(\.isAtOrPastDue)
-        if !urgent.isEmpty && !pack.markdown.contains("Due / Review Items") {
-            // Even when `budget_tokens` is too tiny to fit the header banner inside `pack.markdown`,
-            // never omit due-today or overdue lines.
+        let allUrgentLinesDelivered = urgent.allSatisfy { item in
+            let rendered = item.line
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "<untrusted-clip-", with: "<untrusted_clip_")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return pack.markdown.contains(rendered)
+        }
+        if !urgent.isEmpty && !allUrgentLinesDelivered {
+            // Whenever `budget_tokens` is tight enough to trigger the summary-only `compact` due banner
+            // or `"Budget too small..."`, attach the standalone alert block so due-today/overdue lines
+            // and `base_version`s are never omitted.
             blocks.append(textBlock(ContextPackBuilder.formatDueAlertBanner(
                 projectSlug: project,
                 projectName: pack.projectName,
@@ -801,7 +819,9 @@ final class BinderMCPService: Sendable {
                     .replacingOccurrences(of: "\r\n", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let escaped = singleLine.replacingOccurrences(of: "\"", with: "\\\"")
+                let escaped = singleLine
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
                 headerLines.append("due_item_\(idx + 1): \"[\(item.sectionSlug) L\(item.lineNumber) v:\(item.baseVersion) \(item.kind.rawValue) \(item.dueDate)] \(escaped)\"")
             }
         }
@@ -903,7 +923,8 @@ final class BinderMCPService: Sendable {
         guard let query = args["query"]?.stringValue, !query.isEmpty else {
             throw BinderError.invalidOperation("Missing required argument 'query'")
         }
-        let project = args["project"]?.stringValue ?? pinnedProject
+        let rawProject = args["project"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let project = (rawProject?.isEmpty == false) ? rawProject : pinnedProject
         let limit = max(1, args["limit"]?.intValue ?? 20)
         let includeArchive = args["include_archive"]?.boolValue ?? true
         let hits = try store.search(query: query, project: project, limit: limit, includeArchive: includeArchive)
@@ -1099,6 +1120,7 @@ final class BinderMCPService: Sendable {
                 status: .stale,
                 error: preview.staleReason,
                 conflict: preview.conflict,
+                blockingDueItems: preview.blockingDueItems,
                 hint: "Reconcile against conflict.current_base_version and conflict.current_content, then retry."
             )
             return .init(content: [textBlock(try encodeJSON(resp))], isError: false)

@@ -215,7 +215,7 @@ ARCHIVED_ONLY_TOKEN
         (it_voice / "inbox").mkdir(parents=True)
         (it_voice / "archive").mkdir(parents=True)
         (it_voice / "files").mkdir(parents=True)
-        due_line_a = "- **Lift temporary AV exclusions [due: 2000-01-01]:** Remove 3 Universal UUIDs"
+        due_line_a = r"- **Lift temporary AV exclusions [due: 2000-01-01]:** Remove \\?\C:\Windows\System32\hpatchmonTask.cmd + " + ("Uuid9e5f790c " * 40) + "after VDF rollout"
         due_line_b = "- **Hatz M365 Model Switch** <!-- due: 2000-01-02 -->: Pin fast model"
         review_line_c = "- **Monthly SLA check-in [review: 2000-01-03]:** Non-blocking review"
         (it_voice / "sections/overview.md").write_text("# Overview\n\nIT Voice MSP operations.\n")
@@ -251,17 +251,19 @@ Quarantine sample clip
         assert iv_proj["blocking_due_count"] == 2 and len(iv_proj["due_items"]) == 3, iv_proj
         assert due_line_a in lp_res["content"][1]["text"] and due_line_b in lp_res["content"][1]["text"], lp_res
 
-        # 2. get_context_pack surfaces due lines even when open-questions is NOT in recipe, when due_lookahead_days=-1, or when budget_tokens is tiny
-        for idx, extra_args in enumerate([{}, {"due_lookahead_days": -1}, {"budget_tokens": 20}]):
+        # 2. get_context_pack surfaces due lines even when open-questions is NOT in recipe, when due_lookahead_days=-1,
+        #    when budget_tokens triggers compact summary-only banner (e.g. 220), or when budget_tokens is tiny (20)
+        for idx, extra_args in enumerate([{}, {"due_lookahead_days": -1}, {"budget_tokens": 220}, {"budget_tokens": 20}]):
             cp_args = dict(project="it-voice", **extra_args)
-            cp_res = send("tools/call", dict(name="get_context_pack", arguments=cp_args), 23 + idx)
+            cp_res = send("tools/call", dict(name="get_context_pack", arguments=cp_args), 230 + idx)
             cp_combined = "\n".join(b["text"] for b in cp_res["content"])
             assert due_line_a in cp_combined and due_line_b in cp_combined, (extra_args, cp_combined)
 
-        # 3. read_section (single & batched) on `references` STILL returns `open-questions`'s due lines!
+        # 3. read_section (single & batched) on `references` STILL returns `open-questions`'s due lines (with valid backslash-escaped YAML frontmatter)!
         rs_single = send("tools/call", dict(name="read_section", arguments=dict(project="it-voice", section="references")), 26)
         rs_single_all = "\n".join(b["text"] for b in rs_single["content"])
-        assert due_line_a in rs_single["content"][0]["text"] and due_line_b in rs_single["content"][0]["text"], rs_single
+        assert r"\\\\?\\C:\\Windows\\System32\\hpatchmonTask.cmd" in rs_single["content"][0]["text"], rs_single["content"][0]["text"]
+        assert due_line_b in rs_single["content"][0]["text"], rs_single
         assert due_line_a in rs_single_all and due_line_b in rs_single_all, rs_single
 
         rs_batch = send("tools/call", dict(name="read_section", arguments=dict(project="it-voice", sections=["references"])), 27)
@@ -280,6 +282,15 @@ Quarantine sample clip
         sr_res = send("tools/call", dict(name="search", arguments=dict(project="it-voice", query="NONEXISTENT_QUERY_XYZ")), 30)
         assert json.loads(sr_res["content"][0]["text"]) == []
         assert due_line_a in sr_res["content"][1]["text"] and due_line_b in sr_res["content"][1]["text"], sr_res
+
+        # Empty string project="" on search behaves cleanly rather than failing project identifier validation
+        sr_empty_proj = send("tools/call", dict(name="search", arguments=dict(project="", query="UNIQUE_BETA_TERM")), 301)
+        assert not sr_empty_proj.get("isError") and len(json.loads(sr_empty_proj["content"][0]["text"])) == 1, sr_empty_proj
+
+        # Even failed read/write calls targeting `it-voice` still deliver both due lines so the agent is notified immediately
+        err_read = send("tools/call", dict(name="read_section", arguments=dict(project="it-voice", section="missing-sec")), 302)
+        err_read_all = "\n".join(b["text"] for b in err_read["content"])
+        assert err_read["isError"] and due_line_a in err_read_all and due_line_b in err_read_all, err_read
 
         # 5. add_clip stays open (never blocked) while returning due_items & due_alert
         iv_clip_res = send("tools/call", dict(name="add_clip", arguments=dict(project="it-voice", text="Urgent ticket note")), 31)
@@ -302,6 +313,43 @@ Quarantine sample clip
         assert [d["line"] for d in blocked_json["blocking_due_items"]] == [due_line_a, due_line_b], blocked_json
         oq_ver = blocked_json["section_versions"]["open-questions"]
         assert len(oq_ver) == 8 and all(d["base_version"] == oq_ver for d in blocked_json["blocking_due_items"]), blocked_json
+
+        # Stale propose_changes on an overdue project includes blocking_due_items alongside conflict
+        stale_iv = json.loads(send("tools/call", dict(
+            name="propose_changes",
+            arguments=dict(
+                project="it-voice",
+                reason="Stale edit on overdue project",
+                ops=[dict(op="update_section", section="references", base_version="00000000", append="- Stale")]
+            )
+        ), 321)["content"][0]["text"])
+        assert stale_iv["status"] == "stale" and len(stale_iv["blocking_due_items"]) == 2, stale_iv
+
+        # Deleting `section:open-questions` or sneaking unrelated lines into `open-questions` while resolving 1 of 2 items is also rejected with due_items_blocking
+        del_blk = send("tools/call", dict(
+            name="propose_changes",
+            arguments=dict(
+                project="it-voice",
+                reason="Attempt to delete blocking section",
+                ops=[dict(op="delete", target="section:open-questions", base_version=oq_ver)]
+            )
+        ), 322)
+        assert del_blk["isError"] and json.loads(del_blk["content"][0]["text"])["status"] == "due_items_blocking", del_blk
+
+        sneak_blk = send("tools/call", dict(
+            name="propose_changes",
+            arguments=dict(
+                project="it-voice",
+                reason="Resolve 1 of 2 items while appending unrelated prose to same section",
+                ops=[dict(
+                    op="update_section",
+                    section="open-questions",
+                    base_version=oq_ver,
+                    edits=[dict(find=due_line_a, replace="- [x] Resolved first item\n- Sneaky unrelated bullet")]
+                )]
+            )
+        ), 323)
+        assert sneak_blk["isError"] and json.loads(sneak_blk["content"][0]["text"])["status"] == "due_items_blocking", sneak_blk
 
         # 7. propose_changes with allow_overdue_write=True queues as pending and persists allow_overdue_write in request JSON
         assert "allow_overdue_write" in propose_tool["inputSchema"]["properties"], propose_tool
@@ -332,7 +380,7 @@ Quarantine sample clip
                         base_version=oq_ver,
                         edits=[
                             dict(find=due_line_a, replace="- [x] **Lift temporary AV exclusions [due: 2000-01-01]:** Done"),
-                            dict(find=due_line_b, replace=f"~~{due_line_b}~~")
+                            dict(find=due_line_b, replace="- [ ] ~~**Hatz M365 Model Switch**~~ <!-- due: 2000-01-02 -->")
                         ]
                     ),
                     dict(op="update_section", section="references", base_version=iv_ref_ver, append="- Clean update after resolving deadlines")

@@ -2088,6 +2088,10 @@ struct BinderCoreTestRunner {
             - **[x] Bold completed task** [due: 2026-12-20]
             - [x] Completed task above standalone comment
             <!-- due: 2026-12-20 -->
+            - [ ] Unrelated active task below completed standalone comment (has no due date)
+            - [ ] ~~Struck task with unchecked box~~ <!-- due: 2026-12-20 -->
+            - [ ] ~~Struck task with trailing bracket cue~~ [due: 2026-12-20]
+            - **~~Bold struck task~~:** <!-- due: 2026-12-20 -->
             """
         )
         let (inboxClip, clipPath) = try store.addTextClip(project: slug, text: "Unfiled finding", id: "clip0001")
@@ -2122,6 +2126,10 @@ struct BinderCoreTestRunner {
             # Overview
             - [review: 2026-12-15] [due: 2027-01-01] Multi-cue active deadline
             - ~~Old note~~ Still active task ~~second old note~~ <!-- due: 2026-12-30 -->
+            - ~~~~ <!-- due: 2026-12-29 -->
+            - [ ] Active task with indented standalone comment below
+              <!-- due: 2026-12-28 -->
+            - [ ] Neighbor task below indented comment (no due date)
             """,
             estimatedTokens: 20
         )
@@ -2132,7 +2140,28 @@ struct BinderCoreTestRunner {
             lookaheadDays: 0,
             timeZone: utc
         ).filter { $0.sectionSlug == "overview" }
-        try expect(advDue.count == 2 && advDue.allSatisfy(\.isBlocking), "Adversarial multi-cue / sandwich-strike failed: \(advDue)")
+        try expect(advDue.count == 4 && advDue.allSatisfy(\.isBlocking), "Adversarial multi-cue / sandwich-strike / empty-tilde / indented-comment failed: \(advDue)")
+        try expect(advDue[0].dueDate == "2026-12-28"
+            && advDue[0].lineNumber == 5
+            && advDue[0].line == "- [ ] Active task with indented standalone comment below\n  <!-- due: 2026-12-28 -->",
+            "Expected indented standalone comment below task to pair with preceding line L5, got \(advDue[0])")
+
+        // Verify 700-char MSP due lines with trailing `[due: ...]` are never truncated by formatDueBanner / formatDueAlertBanner
+        let longBody = "- **Datto AV Follow-Up:** " + String(repeating: "Uuid9e5f790c ", count: 55) + "[due: 2026-12-31]"
+        let longItem = DueReminderItem(
+            sectionSlug: "open-questions",
+            sectionTitle: "Open Questions",
+            baseVersion: oq1.baseVersion,
+            kind: .due,
+            dueDate: "2026-12-31",
+            isOverdue: true,
+            isDueToday: false,
+            lineNumber: 3,
+            line: longBody,
+            summary: "Datto AV Follow-Up"
+        )
+        try expect(ContextPackBuilder.formatDueBanner([longItem]).contains(longBody))
+        try expect(ContextPackBuilder.formatDueAlertBanner(projectSlug: slug, items: [longItem]).contains(longBody))
 
         // 2. Hard write-gate rejects unrelated `update_section`, same-section non-resolving `append`, `file_clip`, `create_section`, and `delete(section:)`
         let arch0 = try store.readSection(project: slug, section: "architecture")
@@ -2210,6 +2239,25 @@ struct BinderCoreTestRunner {
             timeZone: utc
         )
         try expect(blockedDeleteSec.status == .dueItemsBlocking)
+
+        // Deleting the section that ITSELF holds the blocking due items (`open-questions`) must NOT bypass the due-date gate!
+        let blockedDeleteBlockingSec = applier.apply(
+            ProposalRequest(
+                id: "p_blk0005b",
+                project: slug,
+                agent: "agent-1",
+                reason: "Attempt to nuke open-questions section to evade due items",
+                ops: [
+                    .delete(target: .section("open-questions"), baseVersion: oq1.baseVersion),
+                    .updateSection(section: "architecture", baseVersion: arch0.baseVersion, append: "- Evaded?")
+                ]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(blockedDeleteBlockingSec.status == .dueItemsBlocking && blockedDeleteBlockingSec.blockingDueItems?.count == 2,
+                   "Deleting the section containing blocking due items must be blocked without allow_overdue_write: \(blockedDeleteBlockingSec)")
+        try expect(try store.readSection(project: slug, section: "open-questions").content == oq1.content)
 
         // Rescheduling an overdue item to TODAY (`2027-01-01`) leaves `today >= due_date`, so it must remain blocking!
         let rescheduledToToday = applier.apply(
@@ -2317,6 +2365,76 @@ struct BinderCoreTestRunner {
             timeZone: utc
         )
         try expect(sneakyPartial.status == .dueItemsBlocking && sneakyPartial.blockingDueItems?.count == 2)
+
+        //    5a-2. Resolving 1 of 2 items WHILE sneaking unrelated prose into THAT SAME SECTION (`open-questions`)
+        //          (via extra edit hunk, delete-and-append-elsewhere, or a 2nd update_section op) is ALSO rejected!
+        let sneakySameSectionMultiHunk = applier.apply(
+            ProposalRequest(
+                id: "p_res_snk2",
+                project: slug,
+                agent: "agent-1",
+                reason: "Resolve 1 item and sneak extra prose into open-questions",
+                ops: [.updateSection(
+                    section: "open-questions",
+                    baseVersion: oq1.baseVersion,
+                    edits: [
+                        SectionEdit(find: dueLine1, replace: "  - [x] **Lift temporary AV exclusions [due: 2026-12-31]:** Removed\n- Sneaky extra unrelated bullet"),
+                    ]
+                )]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(sneakySameSectionMultiHunk.status == .dueItemsBlocking && sneakySameSectionMultiHunk.blockingDueItems?.count == 2,
+                   "Same-section sneaky extra line while 2nd due item remains unresolved must be rejected: \(sneakySameSectionMultiHunk)")
+
+        let afterFirstOnlyContent = oq1.content.replacingOccurrences(
+            of: dueLine1,
+            with: "  - [x] **Lift temporary AV exclusions [due: 2026-12-31]:** Removed"
+        )
+        let afterFirstOnlyVer = BinderUtilities.versionHash(for: afterFirstOnlyContent)
+        let sneakySameSectionTwoOps = applier.apply(
+            ProposalRequest(
+                id: "p_res_snk3",
+                project: slug,
+                agent: "agent-1",
+                reason: "Resolve 1 item then append unrelated prose in 2nd op",
+                ops: [
+                    .updateSection(
+                        section: "open-questions",
+                        baseVersion: oq1.baseVersion,
+                        edits: [SectionEdit(find: dueLine1, replace: "  - [x] **Lift temporary AV exclusions [due: 2026-12-31]:** Removed")]
+                    ),
+                    .updateSection(
+                        section: "open-questions",
+                        baseVersion: afterFirstOnlyVer,
+                        append: "- Unrelated new open question while item 2 is still overdue"
+                    )
+                ]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(sneakySameSectionTwoOps.status == .dueItemsBlocking,
+                   "Two-op partial resolution + same-section append must be rejected: \(sneakySameSectionTwoOps)")
+
+        let sneakyDeleteAndInsertElsewhere = applier.apply(
+            ProposalRequest(
+                id: "p_res_snk4",
+                project: slug,
+                agent: "agent-1",
+                reason: "Delete 1 due line and append unrelated line at bottom",
+                ops: [.updateSection(
+                    section: "open-questions",
+                    baseVersion: oq1.baseVersion,
+                    content: oq1.content.replacingOccurrences(of: dueLine1 + "\n", with: "") + "\n- Brand new unrelated bullet\n"
+                )]
+            ),
+            now: jan1,
+            timeZone: utc
+        )
+        try expect(sneakyDeleteAndInsertElsewhere.status == .dueItemsBlocking,
+                   "Deleting 1 due line while appending an unrelated bullet elsewhere must be rejected: \(sneakyDeleteAndInsertElsewhere)")
 
         //    5b. Resolving item 1 (`[x]`) alone strictly reduces blocking count (2 -> 1) and is ALLOWED!
         let resolveFirst = applier.apply(

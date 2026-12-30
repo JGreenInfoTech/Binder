@@ -52,6 +52,7 @@ final class BinderAppDelegate: NSObject, NSApplicationDelegate {
         appState.dueNotificationManager.onSelectDueSection = { [weak self] project, section in
             self?.openProjectSection(project: project, section: section)
         }
+        appState.dueNotificationManager.installDelegateIfAvailable()
         appState.proposalWatcher.onPendingCountChanged = { [weak self] count in
             self?.menuBarController.updateBadge(pendingCount: count)
         }

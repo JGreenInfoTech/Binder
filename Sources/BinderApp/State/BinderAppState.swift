@@ -240,7 +240,6 @@ final class BinderAppState {
             projects = try store.listProjects()
             if selectedProjectSlug == nil || !projects.contains(where: { $0.slug == selectedProjectSlug }) {
                 selectedProjectSlug = nil
-                loadProject(nil)
                 loadProject(orderedProjectsForPicker.first?.slug)
                 return
             }

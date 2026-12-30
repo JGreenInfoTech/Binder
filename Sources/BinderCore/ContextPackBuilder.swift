@@ -602,34 +602,75 @@ public struct ContextPackBuilder: Sendable {
                 let cueKind = chosenCue.kind
 
                 var exactLine = rawLine
+                var resolvedLineNumber = lineIdx + 1
                 var summary = cleanDueLineSummary(rawLine, regexes: regexes)
                 if summary.isEmpty {
                     // Fall back to adjacent non-empty, uncompleted prose/heading line if the comment stood on its own line.
-                    let nextTrimmed = (lineIdx + 1 < lines.count)
-                        ? lines[lineIdx + 1].trimmingCharacters(in: .whitespaces)
-                        : ""
-                    let prevTrimmed = (lineIdx > 0)
-                        ? lines[lineIdx - 1].trimmingCharacters(in: .whitespaces)
-                        : ""
+                    func isFenceDelimiterLine(_ trimmedLine: String) -> Bool {
+                        trimmedLine.hasPrefix("```") || trimmedLine.hasPrefix("~~~")
+                    }
+                    func lineContainsCue(_ candidateRaw: String) -> Bool {
+                        let scan = blankOutStrikethroughSpans(in: blankOutInlineCodeSpans(in: candidateRaw))
+                        let ns = scan as NSString
+                        let r = NSRange(location: 0, length: ns.length)
+                        return regexes.contains { $0.firstMatch(in: scan, options: [], range: r) != nil }
+                    }
 
-                    if !nextTrimmed.isEmpty {
-                        if isCompletedOrStruckLine(nextTrimmed, cueRegexes: regexes) {
-                            continue
+                    let prevRaw = (lineIdx > 0) ? lines[lineIdx - 1] : ""
+                    let nextRaw = (lineIdx + 1 < lines.count) ? lines[lineIdx + 1] : ""
+                    let prevTrimmed = prevRaw.trimmingCharacters(in: .whitespaces)
+                    let nextTrimmed = nextRaw.trimmingCharacters(in: .whitespaces)
+                    let rawIndent = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+                    let nextIndent = nextRaw.prefix(while: { $0 == " " || $0 == "\t" }).count
+
+                    let canPairPrev = !prevTrimmed.isEmpty && !isFenceDelimiterLine(prevTrimmed) && !lineContainsCue(prevRaw)
+                    let canPairNext = !nextTrimmed.isEmpty && !isFenceDelimiterLine(nextTrimmed)
+                    let preferPrev = !canPairNext
+                        || (canPairPrev && !prevTrimmed.hasPrefix("#")
+                            && (rawIndent > nextIndent || isCompletedOrStruckLine(prevTrimmed, cueRegexes: regexes)))
+
+                    if preferPrev {
+                        if canPairPrev {
+                            if isCompletedOrStruckLine(prevTrimmed, cueRegexes: regexes) {
+                                continue
+                            }
+                            summary = cleanDueLineSummary(prevRaw, regexes: regexes)
+                            if !summary.isEmpty {
+                                exactLine = prevRaw + "\n" + rawLine
+                                resolvedLineNumber = lineIdx
+                            }
                         }
-                        summary = cleanDueLineSummary(lines[lineIdx + 1], regexes: regexes)
-                        if !summary.isEmpty {
-                            exactLine = rawLine + "\n" + lines[lineIdx + 1]
+                        if summary.isEmpty, canPairNext {
+                            if isCompletedOrStruckLine(nextTrimmed, cueRegexes: regexes) {
+                                continue
+                            }
+                            summary = cleanDueLineSummary(nextRaw, regexes: regexes)
+                            if !summary.isEmpty {
+                                exactLine = rawLine + "\n" + nextRaw
+                            }
+                        }
+                    } else {
+                        if canPairNext {
+                            if isCompletedOrStruckLine(nextTrimmed, cueRegexes: regexes) {
+                                continue
+                            }
+                            summary = cleanDueLineSummary(nextRaw, regexes: regexes)
+                            if !summary.isEmpty {
+                                exactLine = rawLine + "\n" + nextRaw
+                            }
+                        }
+                        if summary.isEmpty, canPairPrev {
+                            if isCompletedOrStruckLine(prevTrimmed, cueRegexes: regexes) {
+                                continue
+                            }
+                            summary = cleanDueLineSummary(prevRaw, regexes: regexes)
+                            if !summary.isEmpty {
+                                exactLine = prevRaw + "\n" + rawLine
+                                resolvedLineNumber = lineIdx
+                            }
                         }
                     }
-                    if summary.isEmpty, !prevTrimmed.isEmpty {
-                        if isCompletedOrStruckLine(prevTrimmed, cueRegexes: regexes) {
-                            continue
-                        }
-                        summary = cleanDueLineSummary(lines[lineIdx - 1], regexes: regexes)
-                        if !summary.isEmpty {
-                            exactLine = lines[lineIdx - 1] + "\n" + rawLine
-                        }
-                    }
+
                     if summary.isEmpty {
                         summary = def.title
                     }
@@ -646,7 +687,7 @@ public struct ContextPackBuilder: Sendable {
                     dueDate: dueDate,
                     isOverdue: dueDate < todayStr,
                     isDueToday: dueDate == todayStr,
-                    lineNumber: lineIdx + 1,
+                    lineNumber: resolvedLineNumber,
                     line: exactLine,
                     summary: summary
                 )
@@ -680,7 +721,7 @@ public struct ContextPackBuilder: Sendable {
                 out += "> - `\(item.sectionSlug)` (\(statusLabel)): \(item.summary)\n"
             } else {
                 let verLabel = item.baseVersion.isEmpty ? "" : ", base_version: `\(item.baseVersion)`"
-                let renderedLine = sanitizeBannerLine(item.line, maxLength: 500)
+                let renderedLine = sanitizeBannerLine(item.line, maxLength: 2_000)
                 out += "> - `\(item.sectionSlug)` (L\(item.lineNumber)\(verLabel); \(statusLabel)): \(renderedLine)\n"
             }
         }
@@ -710,7 +751,7 @@ public struct ContextPackBuilder: Sendable {
         for item in items {
             let statusLabel = formatDueStatusLabel(for: item).uppercased()
             let verLabel = item.baseVersion.isEmpty ? "" : " · base_version: \(item.baseVersion)"
-            let renderedLine = sanitizeBannerLine(item.line, maxLength: 600)
+            let renderedLine = sanitizeBannerLine(item.line, maxLength: 4_000)
             out += "- [\(statusLabel)] section: \(item.sectionSlug) (L\(item.lineNumber)\(verLabel))\n  line: \(renderedLine)\n"
         }
         return out.trimmingCharacters(in: .newlines)
@@ -781,8 +822,29 @@ public struct ContextPackBuilder: Sendable {
     private static func isEntirelyStruckText(_ candidate: String) -> Bool {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > 4, trimmed.contains("~~") else { return false }
-        let remaining = blankOutStrikethroughSpans(in: trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
-        return remaining.isEmpty
+        let blanked = blankOutStrikethroughSpans(in: trimmed)
+        guard blanked != trimmed else { return false }
+
+        // Require at least one non-whitespace, non-tilde character inside the struck span(s) so `~~~~` is not treated as struck prose.
+        let origChars = Array(trimmed)
+        let blankChars = Array(blanked)
+        var hasStruckPayload = false
+        for idx in origChars.indices where origChars[idx] != blankChars[idx] && origChars[idx] != "~" {
+            if !origChars[idx].isWhitespace {
+                hasStruckPayload = true
+                break
+            }
+        }
+        guard hasStruckPayload else { return false }
+
+        var remaining = blanked.trimmingCharacters(in: CharacterSet(charactersIn: "*_ \t\n\r"))
+        if remaining.hasPrefix("[ ]") {
+            remaining = String(remaining.dropFirst(3)).trimmingCharacters(in: CharacterSet(charactersIn: "*_ \t\n\r"))
+        }
+        let allowedWrappers = CharacterSet(charactersIn: "*_:—–-")
+        return remaining.unicodeScalars.allSatisfy {
+            CharacterSet.whitespacesAndNewlines.contains($0) || allowedWrappers.contains($0)
+        }
     }
 
     private static func isCompletedOrStruckLine(_ trimmed: String, cueRegexes: [NSRegularExpression]) -> Bool {

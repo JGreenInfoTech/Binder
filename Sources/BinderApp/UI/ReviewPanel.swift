@@ -22,17 +22,22 @@ final class ReviewPanelController {
         }
 
         let width: CGFloat = 490
-        let height: CGFloat = 520
-        let panel = FloatingCapturePanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height))
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let maxPanelHeight = min(680, max(500, (screen?.visibleFrame.height ?? 760) - 40))
+        let panel = FloatingCapturePanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 520))
         panel.onEscape = { [weak self] in self?.close() }
 
         let view = ReviewPanelView(
             watcher: watcher,
             onClose: { [weak self] in self?.close() }
         )
-        panel.contentView = NSHostingView(rootView: view)
+        let hosting = NSHostingView(rootView: view)
+        let fitted = hosting.fittingSize
+        let resolvedHeight = min(max(fitted.height, 420), maxPanelHeight)
+        panel.setContentSize(NSSize(width: width, height: resolvedHeight))
+        panel.contentView = hosting
 
-        positionTopRight(panel, width: width, height: height)
+        positionTopRight(panel, width: width, height: panel.frame.height)
         panel.makeKeyAndOrderFront(nil)
         self.panel = panel
     }
@@ -96,7 +101,7 @@ struct ReviewPanelView: View {
                         secretWarningBanner(item.preview.secretFindings)
                     }
                     if !item.preview.blockingDueItems.isEmpty || item.request.allowOverdueWrite {
-                        overdueWriteWarningBanner(item.preview.blockingDueItems)
+                        overdueWriteWarningBanner(item.preview.blockingDueItems, isExplicitOverride: item.request.allowOverdueWrite)
                     }
 
                     if isEditing {
@@ -210,14 +215,20 @@ struct ReviewPanelView: View {
         .background(BinderTheme.warningBackground, in: RoundedRectangle(cornerRadius: BinderTheme.cornerRadiusSM))
     }
 
-    private func overdueWriteWarningBanner(_ blocking: [DueReminderItem]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func overdueWriteWarningBanner(_ blocking: [DueReminderItem], isExplicitOverride: Bool) -> some View {
+        let headingText: String
+        if blocking.isEmpty {
+            headingText = "Overdue write override (allow_overdue_write: true) — escalated to Always Ask."
+        } else if isExplicitOverride {
+            headingText = "Overdue write override (allow_overdue_write: true) — leaves \(blocking.count) due/overdue deadline(s) unresolved:"
+        } else {
+            headingText = "Active deadline lock — escalated to Always Ask (leaves \(blocking.count) due/overdue deadline(s) unresolved):"
+        }
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .top, spacing: BinderTheme.spacingSM) {
                 Image(systemName: "exclamationmark.octagon.fill")
                     .foregroundStyle(BinderTheme.dangerText)
-                Text(blocking.isEmpty
-                    ? "Overdue write override (allow_overdue_write: true) — escalated to Always Ask."
-                    : "Overdue write override (allow_overdue_write: true) — leaves \(blocking.count) due/overdue deadline(s) unresolved:")
+                Text(headingText)
                     .font(BinderTheme.captionFont.weight(.semibold))
                     .foregroundStyle(BinderTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -299,7 +310,7 @@ struct ReviewPanelView: View {
                 }
             }
         }
-        .frame(minHeight: 160, maxHeight: 260)
+        .frame(minHeight: 120, maxHeight: 250)
     }
 
     private func diffPrefix(_ kind: DiffLine.Kind) -> String {

@@ -137,6 +137,17 @@ public struct ProposalApplier: Sendable {
             sectionVersions[def.slug] = sec.baseVersion
         }
 
+        let hasGatedSectionWrite = request.ops.contains(where: \.isGatedSectionWrite)
+        let initialBlockingDueItems: [DueReminderItem] = hasGatedSectionWrite
+            ? ContextPackBuilder.scanDueReminders(
+                config: initialConfig,
+                sections: initialSections,
+                referenceDate: now,
+                lookaheadDays: 0,
+                timeZone: timeZone
+            ).filter(\.isBlocking)
+            : []
+
         // Load inbox & archive clip maps
         var inboxClips: [String: (clip: Clip, url: URL)] = [:]
         var archiveClips: [String: (clip: Clip, url: URL)] = [:]
@@ -347,7 +358,8 @@ public struct ProposalApplier: Sendable {
                             isStale: true,
                             staleReason: "Section '\(sectionSlug)' changed since read (expected \(baseVersion), actual \(currentVersion))",
                             conflict: conflict,
-                            secretFindings: secretFindings
+                            secretFindings: secretFindings,
+                            blockingDueItems: initialBlockingDueItems
                         )
                         return PlannedPlan(
                             preview: preview,
@@ -531,7 +543,8 @@ public struct ProposalApplier: Sendable {
                             isStale: true,
                             staleReason: "Section '\(sectionSlug)' changed since read (expected \(baseVersion), actual \(currentVersion))",
                             conflict: conflict,
-                            secretFindings: secretFindings
+                            secretFindings: secretFindings,
+                            blockingDueItems: initialBlockingDueItems
                         )
                         return PlannedPlan(
                             preview: preview,
@@ -659,16 +672,17 @@ public struct ProposalApplier: Sendable {
 
         // Evaluate strict due-date section-write gate (`today >= due_date` for `due:` cues; `review:` never blocks).
         var blockingDueItems: [DueReminderItem] = []
-        if request.ops.contains(where: \.isGatedSectionWrite) {
-            let beforeBlocking = ContextPackBuilder.scanDueReminders(
-                config: initialConfig,
-                sections: initialSections,
-                referenceDate: now,
-                lookaheadDays: 0,
-                timeZone: timeZone
-            ).filter(\.isBlocking)
+        if hasGatedSectionWrite && !initialBlockingDueItems.isEmpty {
+            let beforeBlocking = initialBlockingDueItems
+            // Deleting an entire section that currently holds blocking `due:` items destroys the section rather than
+            // clearing/checking-off/rescheduling the deadline, so it requires resolving the item first or `allow_overdue_write: true`.
+            let deletedBlockingSection = sectionsToDelete.contains { deletedSlug in
+                beforeBlocking.contains { $0.sectionSlug == deletedSlug }
+            }
 
-            if !beforeBlocking.isEmpty {
+            if deletedBlockingSection {
+                blockingDueItems = beforeBlocking
+            } else {
                 var finalSections: [String: SectionContent] = [:]
                 for def in workingConfig.sections {
                     let content = workingSections[def.slug] ?? ""
@@ -690,41 +704,40 @@ public struct ProposalApplier: Sendable {
                 ).filter(\.isBlocking)
 
                 if !afterBlocking.isEmpty {
-                    let hasCreateOrFileClip = request.ops.contains { op in
+                    let hasNonResolvingSectionOp = request.ops.contains { op in
                         switch op {
-                        case .createSection, .fileClip: return true
-                        default: return false
+                        case .createSection, .fileClip, .delete:
+                            return true
+                        case .updateSection, .addClip, .archiveClips, .reorderSections, .setPreset:
+                            return false
                         }
                     }
-                    let mutatedSectionSlugs = Set(request.ops.compactMap { op -> String? in
-                        switch op {
-                        case .updateSection(let slug, _, _, _, _, _, _, _):
+                    let updatedSectionSlugs = Set(request.ops.compactMap { op -> String? in
+                        if case .updateSection(let slug, _, _, _, _, _, _, _) = op {
                             return slug
-                        case .delete(let target, _):
-                            if case .section(let slug) = target { return slug }
-                            return nil
-                        default:
-                            return nil
                         }
+                        return nil
                     })
                     let beforeBySection = Dictionary(grouping: beforeBlocking, by: \.sectionSlug)
                     let afterBySection = Dictionary(grouping: afterBlocking, by: \.sectionSlug)
-                    let noNewBlockingItemsIntroduced = afterBlocking.allSatisfy { afterItem in
-                        beforeBlocking.contains {
-                            $0.sectionSlug == afterItem.sectionSlug
-                                && $0.dueDate == afterItem.dueDate
-                                && $0.summary == afterItem.summary
-                        }
+
+                    // Ensure non-mutated sections did not somehow gain blocking items.
+                    let untouchedSectionsClean = afterBySection.keys.allSatisfy { slug in
+                        updatedSectionSlugs.contains(slug) || (afterBySection[slug]?.count ?? 0) <= (beforeBySection[slug]?.count ?? 0)
                     }
-                    let strictlyResolvesExistingBlockingOnly = !hasCreateOrFileClip
-                        && !mutatedSectionSlugs.isEmpty
-                        && noNewBlockingItemsIntroduced
-                        && mutatedSectionSlugs.allSatisfy { slug in
-                            let beforeCount = beforeBySection[slug]?.count ?? 0
-                            let afterCount = afterBySection[slug]?.count ?? 0
-                            return beforeCount > 0 && afterCount < beforeCount
-                        }
+
+                    let strictlyResolvesExistingBlockingOnly = !hasNonResolvingSectionOp
+                        && !updatedSectionSlugs.isEmpty
+                        && untouchedSectionsClean
                         && afterBlocking.count < beforeBlocking.count
+                        && updatedSectionSlugs.allSatisfy { slug in
+                            Self.sectionEditOnlyResolvesBlockingItems(
+                                oldContent: initialSections[slug]?.content ?? "",
+                                newContent: workingSections[slug] ?? "",
+                                beforeItems: beforeBySection[slug] ?? [],
+                                afterItems: afterBySection[slug] ?? []
+                            )
+                        }
 
                     if !strictlyResolvesExistingBlockingOnly {
                         // Return all currently active on-disk blocking items (`beforeBlocking`) so every `base_version`,
@@ -1048,5 +1061,87 @@ public struct ProposalApplier: Sendable {
             lines.append("  when_to_use: \(hint)")
         }
         return lines
+    }
+
+    /// Verifies that when a project still has unresolved blocking deadlines after simulation (`!afterBlocking.isEmpty`),
+    /// a section mutation in `slug` strictly resolved one or more of `beforeItems` in-place (leaving all other non-empty
+    /// lines in `oldContent` intact and inserting no extra unrelated lines).
+    private static func sectionEditOnlyResolvesBlockingItems(
+        oldContent: String,
+        newContent: String,
+        beforeItems: [DueReminderItem],
+        afterItems: [DueReminderItem]
+    ) -> Bool {
+        guard !beforeItems.isEmpty, afterItems.count < beforeItems.count else {
+            return false
+        }
+
+        // Match each remaining `afterItem` to a distinct `beforeItem` (multiplicity-aware) so we identify
+        // which `beforeItems` remain unresolved (fixed anchors) vs which were resolved (mutable slots).
+        var unmatchedBeforeIndices = Set(beforeItems.indices)
+        for afterItem in afterItems {
+            if let exactIdx = unmatchedBeforeIndices.first(where: {
+                beforeItems[$0].dueDate == afterItem.dueDate
+                    && beforeItems[$0].summary == afterItem.summary
+                    && beforeItems[$0].line == afterItem.line
+            }) {
+                unmatchedBeforeIndices.remove(exactIdx)
+            } else if let summaryIdx = unmatchedBeforeIndices.first(where: {
+                beforeItems[$0].dueDate == afterItem.dueDate
+                    && beforeItems[$0].summary == afterItem.summary
+            }) {
+                unmatchedBeforeIndices.remove(summaryIdx)
+            } else {
+                return false
+            }
+        }
+        guard !unmatchedBeforeIndices.isEmpty else { return false }
+
+        let oldLines = oldContent.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let newLines = newContent.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+
+        var resolvedOldLineIndices = Set<Int>()
+        for bIdx in unmatchedBeforeIndices {
+            let item = beforeItems[bIdx]
+            let start = max(0, item.lineNumber - 1)
+            let span = max(1, item.line.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n").count)
+            let end = min(oldLines.count, start + span)
+            if start < end {
+                for idx in start..<end {
+                    resolvedOldLineIndices.insert(idx)
+                }
+            }
+        }
+
+        var fixedAnchors: [String] = []
+        var gapBudgets: [Int] = [0]
+        for (idx, line) in oldLines.enumerated() {
+            if resolvedOldLineIndices.contains(idx) {
+                gapBudgets[gapBudgets.count - 1] += 1
+            } else if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                fixedAnchors.append(line)
+                gapBudgets.append(0)
+            }
+        }
+
+        let newNonEmpty = newLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        var reachable = Set(0 ... min(newNonEmpty.count, gapBudgets[0]))
+        for g in 0 ..< fixedAnchors.count {
+            let anchor = fixedAnchors[g]
+            let nextBudget = gapBudgets[g + 1]
+            var nextReachable = Set<Int>()
+            for pos in reachable where pos < newNonEmpty.count && newNonEmpty[pos] == anchor {
+                let afterAnchor = pos + 1
+                let upper = min(newNonEmpty.count, afterAnchor + nextBudget)
+                for k in afterAnchor ... upper {
+                    nextReachable.insert(k)
+                }
+            }
+            if nextReachable.isEmpty {
+                return false
+            }
+            reachable = nextReachable
+        }
+        return reachable.contains(newNonEmpty.count)
     }
 }
